@@ -1,4 +1,4 @@
-# Firmware and Preset Backup/Upload Tool for the Fractal AM4 Amp Modeler
+# Firmware Upload and Preset Backup Tool for the Fractal AM4 Amp Modeler
 
 ![Description](am4-firmware-tool_screenshot-1a.jpg)
 
