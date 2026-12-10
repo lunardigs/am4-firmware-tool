@@ -1,0 +1,1198 @@
+#!/usr/bin/env python3
+"""am4-gui: a simple Fractal-Bot style window for the AM4 tools in this folder (GTK 4).
+
+Two jobs from the start screen:
+  Back up      - save presets and/or system settings from the AM4
+  Send a file  - drop any .syx: firmware and cab packs are installed, backups are restored
+The window runs am4-backup, am4-restore, am4-syx-send and am4-syx-verify as separate
+programs (exactly as on the command line) and turns their output into a progress bar.
+"""
+
+import codecs
+import datetime
+import glob
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import threading
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Gdk", "4.0")
+from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+LOG_DIR = os.path.join(HERE, "logs")
+CONFIG = os.path.join(os.path.expanduser("~"), ".config", "am4-tools", "gui.json")
+TOOL = {n: os.path.join(HERE, n) for n in ("am4-backup", "am4-restore", "am4-syx-send", "am4-syx-verify")}
+BANKS, SLOTS = 26, 4
+SEC_PER_UPLOAD_MSG = 0.054          # measured: firmware 7,513 msgs in 403 s, cabs 32,235 in 1,745 s
+SEC_PER_PRESET_RESTORE = 0.8        # measured: 104 presets in 84 s incl. safety backup and read-back
+
+CSS = """
+.am4-card { border-radius: 12px; padding: 18px;
+            background-color: alpha(currentColor, 0.04);
+            border: 1px solid alpha(currentColor, 0.14); }
+.am4-drop { border-radius: 12px; padding: 30px;
+            border: 2px dashed alpha(currentColor, 0.30); }
+.am4-drop-hover { background-color: alpha(#3daee9, 0.15); border-color: #3daee9; }
+.am4-home-btn { border-radius: 12px; padding: 24px 18px; }
+.am4-title { font-size: 20pt; font-weight: bold; }
+.am4-heading { font-size: 13pt; font-weight: bold; }
+.am4-dim { opacity: 0.70; }
+.am4-ok { color: #27ae60; }
+.am4-bad { color: #da4453; }
+.am4-off { color: #7f8c8d; }
+.am4-slot { min-width: 26px; min-height: 22px; padding: 1px 4px; }
+.am4-slot:checked { background-image: none; background-color: #3daee9; color: white; border-color: #2980b9; }
+.am4-slot:disabled { opacity: 0.35; }
+.am4-footer { padding: 10px 24px; border-top: 1px solid alpha(currentColor, 0.12);
+              background-color: alpha(currentColor, 0.03); }
+.am4-bank { font-weight: bold; min-width: 18px; }
+.am4-big { padding: 8px 28px; font-weight: bold; }
+progressbar > trough, progressbar > trough > progress { min-height: 12px; border-radius: 6px; }
+"""
+
+
+# ---------------------------------------------------------------- small helpers
+
+def name(idx):
+    return f"{chr(ord('A') + idx // SLOTS)}{idx % SLOTS + 1}"
+
+
+def index(text):
+    t = text.strip().upper()
+    return (ord(t[0]) - ord("A")) * SLOTS + int(t[1]) - 1
+
+
+def parse_ranges(text):
+    """'A1-B2, C4' -> [0..5, 11]"""
+    out = []
+    for part in text.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        a, _, b = part.partition("-")
+        out += range(index(a), index(b or a) + 1)
+    return out
+
+
+def ranges(idxs):
+    idxs, out, i = sorted(idxs), [], 0
+    while i < len(idxs):
+        j = i
+        while j + 1 < len(idxs) and idxs[j + 1] == idxs[j] + 1:
+            j += 1
+        out.append(name(idxs[i]) if i == j else f"{name(idxs[i])}–{name(idxs[j])}")
+        i = j + 1
+    return ", ".join(out)
+
+
+def duration(sec):
+    sec = int(round(sec))
+    if sec < 60:
+        return f"{sec} s"
+    m, s = divmod(sec, 60)
+    return f"{m} min" if m >= 10 else f"{m} min {s:02d} s"
+
+
+def list_ports():
+    names = {}
+    try:
+        with open("/proc/asound/cards") as fh:
+            for line in fh:
+                m = re.match(r"\s*(\d+)\s+\[(.*?)\s*\]:\s*(.*)", line)
+                if m:
+                    names[int(m.group(1))] = m.group(2)
+    except OSError:
+        pass
+    out = []
+    for path in sorted(glob.glob("/dev/snd/midiC*D*")):
+        m = re.search(r"midiC(\d+)D(\d+)$", path)
+        if m:
+            out.append((path, names.get(int(m.group(1)), "unknown")))
+    return out
+
+
+def load_config():
+    try:
+        with open(CONFIG) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_config(cfg):
+    try:
+        os.makedirs(os.path.dirname(CONFIG), exist_ok=True)
+        with open(CONFIG, "w") as fh:
+            json.dump(cfg, fh, indent=1)
+    except OSError:
+        pass
+
+
+def label(text="", *classes, xalign=0.0, wrap=True, **kw):
+    lbl = Gtk.Label(label=text, xalign=xalign, wrap=wrap, **kw)
+    for c in classes:
+        lbl.add_css_class(c)
+    return lbl
+
+
+def vbox(spacing=12, *classes, **kw):
+    b = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing, **kw)
+    for c in classes:
+        b.add_css_class(c)
+    return b
+
+
+def hbox(spacing=12, **kw):
+    return Gtk.Box(spacing=spacing, **kw)
+
+
+def icon(name_, size=48):
+    img = Gtk.Image.new_from_icon_name(name_)
+    img.set_pixel_size(size)
+    return img
+
+
+def radio(text, group=None):
+    r = Gtk.CheckButton(label=text)
+    if group:
+        r.set_group(group)
+    return r
+
+
+# ---------------------------------------------------------------- preset picker
+
+class PresetGrid(Gtk.Box):
+    """A1-Z4 as toggle buttons, banks in two columns."""
+
+    def __init__(self, on_change):
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.on_change = on_change
+        self.single = False
+        self.buttons = []
+        self.lock = False
+        tools = hbox(6)
+        self.all_btn = Gtk.Button(label="Select all")
+        self.all_btn.connect("clicked", lambda *_: self.set_all(True))
+        none = Gtk.Button(label="Clear")
+        none.connect("clicked", lambda *_: self.set_all(False))
+        self.count = label("", "am4-dim", hexpand=True, xalign=1)
+        tools.append(self.all_btn)
+        tools.append(none)
+        tools.append(self.count)
+        self.append(tools)
+        grid = Gtk.Grid(column_spacing=3, row_spacing=3, halign=Gtk.Align.CENTER)
+        half = BANKS // 2
+        for bank in range(BANKS):
+            col0 = 0 if bank < half else 6
+            row = bank % half
+            grid.attach(label(chr(ord("A") + bank), "am4-bank", xalign=1, wrap=False), col0, row, 1, 1)
+            for slot in range(SLOTS):
+                b = Gtk.ToggleButton(label=str(slot + 1), tooltip_text=name(bank * SLOTS + slot))
+                b.add_css_class("am4-slot")
+                b.connect("toggled", self.toggled)
+                grid.attach(b, col0 + 1 + slot, row, 1, 1)
+                self.buttons.append(b)
+        grid.attach(Gtk.Box(width_request=24), 5, 0, 1, 1)
+        self.append(grid)
+        self.update_count()
+
+    def set_available(self, idxs):
+        avail = set(idxs)
+        self.lock = True
+        for i, b in enumerate(self.buttons):
+            b.set_sensitive(i in avail)
+            if i not in avail:
+                b.set_active(False)
+        self.lock = False
+        self.update_count()
+
+    def set_single(self, single):
+        self.single = single
+        self.all_btn.set_visible(not single)
+        if single and len(self.selected()) > 1:
+            keep = self.selected()[0]
+            self.set_all(False)
+            self.buttons[keep].set_active(True)
+        self.update_count()
+
+    def set_all(self, on):
+        self.lock = True
+        for b in self.buttons:
+            if b.get_sensitive():
+                b.set_active(on)
+        self.lock = False
+        self.update_count()
+        self.on_change()
+
+    def toggled(self, btn):
+        if self.lock:
+            return
+        if self.single and btn.get_active():
+            self.lock = True
+            for b in self.buttons:
+                if b is not btn:
+                    b.set_active(False)
+            self.lock = False
+        self.update_count()
+        self.on_change()
+
+    def selected(self):
+        return [i for i, b in enumerate(self.buttons) if b.get_active()]
+
+    def update_count(self):
+        n = len(self.selected())
+        if self.single:
+            self.count.set_text(f"Selected: {name(self.selected()[0])}" if n else "Pick one preset")
+        else:
+            self.count.set_text(f"{n} selected" if n else "Nothing selected")
+
+
+# ---------------------------------------------------------------- main window
+
+class Window(Gtk.ApplicationWindow):
+    def __init__(self, app):
+        super().__init__(application=app, title="AM4 Tools")
+        self.set_default_size(800, 760)
+        self.cfg = load_config()
+        self.ports = []
+        self.device_ok = False
+        self.proc = None
+        self.task = None
+        self.send_file = None
+        self.send_info = None
+        self.checking = False
+        self.connect("close-request", self.on_close)
+
+        prov = Gtk.CssProvider()
+        prov.load_from_string(CSS)
+        Gtk.StyleContext.add_provider_for_display(Gdk.Display.get_default(), prov,
+                                                  Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+        # header bar
+        hb = Gtk.HeaderBar()
+        self.back_btn = Gtk.Button(icon_name="go-previous-symbolic", tooltip_text="Back", visible=False)
+        self.back_btn.connect("clicked", lambda *_: self.go("home"))
+        hb.pack_start(self.back_btn)
+        title = hbox(8)
+        title.append(label("AM4 Tools", "am4-heading", wrap=False))
+        self.dev_dot = label("●", wrap=False)
+        self.dev_text = label("", "am4-dim", wrap=False)
+        title.append(self.dev_dot)
+        title.append(self.dev_text)
+        hb.set_title_widget(title)
+        hb.pack_end(self.settings_menu())
+        self.set_titlebar(hb)
+
+        self.stack = Gtk.Stack(transition_type=Gtk.StackTransitionType.SLIDE_LEFT_RIGHT,
+                               transition_duration=180)
+        for pname, built in (("home", self.home_page()), ("backup", self.backup_page()),
+                             ("send", self.send_page()), ("progress", self.progress_page()),
+                             ("result", self.result_page())):
+            page, footer = built if isinstance(built, tuple) else (built, None)
+            sw = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER, vexpand=True)
+            clamp = vbox(18, margin_top=24, margin_bottom=24, margin_start=24, margin_end=24,
+                         halign=Gtk.Align.CENTER, width_request=640)
+            clamp.append(page)
+            sw.set_child(clamp)
+            outer = vbox(0)
+            outer.append(sw)
+            if footer:
+                bar = hbox(0, css_classes=["am4-footer"])
+                footer.set_halign(Gtk.Align.CENTER)
+                footer.set_size_request(640, -1)
+                bar.append(footer)
+                footer.set_hexpand(True)
+                outer.append(bar)
+            self.stack.add_named(outer, pname)
+        self.set_child(self.stack)
+
+        self.refresh_ports()
+        GLib.timeout_add_seconds(2, self.refresh_ports)
+
+    # ------------------------------------------------------------ navigation / device
+
+    def go(self, page):
+        self.stack.set_visible_child_name(page)
+        self.back_btn.set_visible(page in ("backup", "send"))
+
+    def settings_menu(self):
+        mb = Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Settings")
+        pop = Gtk.Popover()
+        box = vbox(10, margin_top=10, margin_bottom=10, margin_start=10, margin_end=10)
+        box.append(label("MIDI port", "am4-heading"))
+        self.port_dd = Gtk.DropDown.new_from_strings(["(searching)"])
+        self.port_dd.connect("notify::selected", lambda *_: self.update_device_state())
+        box.append(self.port_dd)
+        box.append(label("Normally found automatically.", "am4-dim"))
+        self.save_logs = Gtk.CheckButton(label="Save MIDI logs (for troubleshooting)")
+        box.append(self.save_logs)
+        open_btn = Gtk.Button(label="Open tools folder")
+        open_btn.connect("clicked", lambda *_: self.open_folder(HERE))
+        box.append(open_btn)
+        pop.set_child(box)
+        mb.set_popover(pop)
+        return mb
+
+    def port(self):
+        i = self.port_dd.get_selected()
+        if not self.ports or i == Gtk.INVALID_LIST_POSITION or i >= len(self.ports):
+            return None
+        return self.ports[i]
+
+    def refresh_ports(self):
+        ports = list_ports()
+        if ports != self.ports:
+            old = self.port()
+            self.ports = ports
+            labels = [f"{n}  ({p})" for p, n in ports] or ["(no MIDI ports found)"]
+            self.port_dd.set_model(Gtk.StringList.new(labels))
+            pick = next((i for i, p in enumerate(ports) if old and p[0] == old[0]), None)
+            if pick is None:
+                pick = next((i for i, (_, n) in enumerate(ports) if "AM4" in n.upper()), 0)
+            self.port_dd.set_selected(pick)
+        self.update_device_state()
+        return True
+
+    def update_device_state(self):
+        p = self.port()
+        self.device_ok = p is not None and "AM4" in p[1].upper()
+        for c in ("am4-ok", "am4-off", "am4-bad"):
+            self.dev_dot.remove_css_class(c)
+        if self.device_ok:
+            self.dev_dot.add_css_class("am4-ok")
+            self.dev_text.set_text("AM4 connected")
+        elif p is not None:
+            self.dev_dot.add_css_class("am4-bad")
+            self.dev_text.set_text(f"Using {p[1]} (not an AM4)")
+            self.device_ok = True     # the user picked another port on purpose
+        else:
+            self.dev_dot.add_css_class("am4-off")
+            self.dev_text.set_text("Connect your AM4 by USB")
+        self.update_buttons()
+
+    def device_args(self, kind):
+        args = ["--port", self.port()[0]]
+        if self.save_logs.get_active():
+            os.makedirs(LOG_DIR, exist_ok=True)
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            args += ["--log", os.path.join(LOG_DIR, f"{kind}-{stamp}.log")]
+        return args
+
+    def open_folder(self, path, select=None):
+        launcher = Gtk.FileLauncher.new(Gio.File.new_for_path(select or path))
+        if select:
+            launcher.open_containing_folder(self, None, lambda l, r: self._finish_launch(l, r, True))
+        else:
+            launcher.launch(self, None, lambda l, r: self._finish_launch(l, r, False))
+
+    @staticmethod
+    def _finish_launch(launcher, res, containing):
+        try:
+            launcher.open_containing_folder_finish(res) if containing else launcher.launch_finish(res)
+        except GLib.Error:
+            pass
+
+    def alert(self, message, detail=""):
+        Gtk.AlertDialog(message=message, detail=detail).show(self)
+
+    def confirm(self, message, detail, ok_label, then):
+        dlg = Gtk.AlertDialog(message=message, detail=detail, buttons=["Cancel", ok_label],
+                              cancel_button=0, default_button=1)
+
+        def done(d, res):
+            try:
+                if d.choose_finish(res) == 1:
+                    then()
+            except GLib.Error:
+                pass
+
+        dlg.choose(self, None, done)
+
+    # ------------------------------------------------------------ home
+
+    def home_page(self):
+        page = vbox(20)
+        page.append(label("What would you like to do?", "am4-title", xalign=0.5))
+        row = hbox(18, homogeneous=True)
+        for icon_name, title, sub, target in (
+                ("document-save-symbolic", "Back up",
+                 "Save your presets and system settings from the AM4 to a file.", "backup"),
+                ("system-software-update-symbolic", "Send a file",
+                 "Install firmware or a cab pack, or restore presets from a backup.", "send")):
+            btn = Gtk.Button()
+            btn.add_css_class("am4-home-btn")
+            inner = vbox(10)
+            inner.append(icon(icon_name, 56))
+            inner.append(label(title, "am4-title", xalign=0.5))
+            inner.append(label(sub, "am4-dim", xalign=0.5, justify=Gtk.Justification.CENTER))
+            btn.set_child(inner)
+            btn.connect("clicked", lambda _b, t=target: self.go(t))
+            row.append(btn)
+        page.append(row)
+        tips = vbox(6, "am4-card")
+        tips.append(label("Safe by design", "am4-heading"))
+        for t in ("Every file is checked before anything is sent.",
+                  "Before presets are replaced, the current ones are saved automatically, and "
+                  "afterwards each restored preset is read back and compared.",
+                  "Each message waits for the AM4 to confirm it, just like AM4-Edit."):
+            tips.append(label("•  " + t, "am4-dim"))
+        page.append(tips)
+        return page
+
+    # ------------------------------------------------------------ backup
+
+    def backup_page(self):
+        page = vbox(16)
+        page.append(label("Back up the AM4", "am4-title"))
+        page.append(label("Reads from the AM4 and saves a .syx file. Nothing on the AM4 is changed.", "am4-dim"))
+        card = vbox(10, "am4-card")
+        self.b_all = radio("Everything — system settings and all 104 presets  (recommended, about 20 s)")
+        self.b_presets = radio("All 104 presets", self.b_all)
+        self.b_system = radio("System settings only", self.b_all)
+        self.b_some = radio("Choose presets…", self.b_all)
+        self.b_all.set_active(True)
+        for r in (self.b_all, self.b_presets, self.b_system, self.b_some):
+            r.connect("toggled", lambda *_: self.update_buttons())
+            card.append(r)
+        self.b_grid = PresetGrid(self.update_buttons)
+        self.b_reveal = Gtk.Revealer(child=self.b_grid)
+        card.append(self.b_reveal)
+        page.append(card)
+
+        where = hbox(10, css_classes=["am4-card"])
+        where.append(icon("folder-symbolic", 24))
+        self.b_dir_label = label("", hexpand=True, wrap=False, ellipsize=3)
+        where.append(self.b_dir_label)
+        change = Gtk.Button(label="Change…")
+        change.connect("clicked", self.choose_backup_dir)
+        where.append(change)
+        page.append(where)
+        self.set_backup_dir(self.cfg.get("backup_dir") or HERE)
+
+        self.b_start = Gtk.Button(label="Start backup", halign=Gtk.Align.END)
+        self.b_start.add_css_class("suggested-action")
+        self.b_start.add_css_class("am4-big")
+        self.b_start.connect("clicked", self.on_backup)
+        self.b_hint = label("", "am4-dim", xalign=1, hexpand=True)
+        footer = hbox(12)
+        footer.append(self.b_hint)
+        footer.append(self.b_start)
+        return page, footer
+
+    def set_backup_dir(self, path):
+        self.backup_dir = path
+        self.b_dir_label.set_text(f"Save to: {path.replace(os.path.expanduser('~'), '~', 1)}")
+
+    def choose_backup_dir(self, *_):
+        dlg = Gtk.FileDialog(title="Folder for backups")
+        dlg.set_initial_folder(Gio.File.new_for_path(self.backup_dir))
+
+        def done(d, res):
+            try:
+                f = d.select_folder_finish(res)
+            except GLib.Error:
+                return
+            if f:
+                self.set_backup_dir(f.get_path())
+                self.cfg["backup_dir"] = f.get_path()
+                save_config(self.cfg)
+
+        dlg.select_folder(self, None, done)
+
+    def on_backup(self, *_):
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+        if self.b_some.get_active():
+            sel = self.b_grid.selected()
+            args = ["preset"] + [name(i) for i in sel]
+            base, what = "AM4-presets-" + ranges(sel).replace(", ", "_").replace("–", "-"), f"{len(sel)} preset(s)"
+            if len(base) > 60:
+                base = f"AM4-presets-{len(sel)}"
+        elif self.b_presets.get_active():
+            args, base, what = ["presets"], "AM4-presets", "all presets"
+        elif self.b_system.get_active():
+            args, base, what = ["system"], "AM4-system", "system settings"
+        else:
+            args, base, what = ["all"], "AM4-backup", "system settings and all presets"
+        out = os.path.join(self.backup_dir, f"{base}-{stamp}.syx")
+        n = 2
+        while os.path.exists(out):
+            out = os.path.join(self.backup_dir, f"{base}-{stamp}-{n}.syx")
+            n += 1
+        self.start("am4-backup", args + ["-o", out] + self.device_args("backup"),
+                   dict(kind="backup", title="Backing up", what=what, output=out))
+
+    # ------------------------------------------------------------ send a file
+
+    def send_page(self):
+        page = vbox(16)
+        page.append(label("Send a file to the AM4", "am4-title"))
+
+        self.drop = vbox(10, "am4-drop")
+        self.drop.append(icon("document-open-symbolic", 48))
+        self.drop.append(label("Drop a .syx file here", "am4-heading", xalign=0.5))
+        self.drop.append(label("Firmware, cab packs and backups are recognised automatically.",
+                               "am4-dim", xalign=0.5))
+        choose = Gtk.Button(label="Choose file…", halign=Gtk.Align.CENTER)
+        choose.connect("clicked", self.choose_send_file)
+        self.drop.append(choose)
+        target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        target.connect("drop", self.on_drop)
+        target.connect("enter", lambda *_: (self.drop.add_css_class("am4-drop-hover"), Gdk.DragAction.COPY)[1])
+        target.connect("leave", lambda *_: self.drop.remove_css_class("am4-drop-hover"))
+        self.drop.add_controller(target)
+        page.append(self.drop)
+
+        # file card
+        self.f_card = hbox(14, css_classes=["am4-card"], visible=False)
+        self.f_icon = icon("text-x-generic-symbolic", 40)
+        self.f_card.append(self.f_icon)
+        info = vbox(2, hexpand=True)
+        self.f_title = label("", "am4-heading")
+        self.f_name = label("", "am4-dim", wrap=False, ellipsize=2)
+        self.f_status = label("")
+        info.append(self.f_title)
+        info.append(self.f_name)
+        info.append(self.f_status)
+        self.f_card.append(info)
+        self.f_spinner = Gtk.Spinner()
+        self.f_card.append(self.f_spinner)
+        other = Gtk.Button(label="Other file…", valign=Gtk.Align.CENTER)
+        other.connect("clicked", self.choose_send_file)
+        self.f_card.append(other)
+        page.append(self.f_card)
+
+        # restore options
+        self.r_box = vbox(10, "am4-card", visible=False)
+        self.r_all = radio("Restore all presets in the file")
+        self.r_some = radio("Restore chosen presets", self.r_all)
+        self.r_try = radio("Try one preset — loads it into the edit buffer, nothing is saved", self.r_all)
+        self.r_all.set_active(True)
+        for r in (self.r_all, self.r_some, self.r_try):
+            r.connect("toggled", self.on_restore_mode)
+            self.r_box.append(r)
+        self.r_grid = PresetGrid(self.update_buttons)
+        self.r_reveal = Gtk.Revealer(child=self.r_grid)
+        self.r_box.append(self.r_reveal)
+        to_row = hbox(8)
+        self.r_to_check = Gtk.CheckButton(label="Store it in a different slot:")
+        self.r_to_check.connect("toggled", lambda *_: self.update_buttons())
+        self.r_to = Gtk.DropDown.new_from_strings([name(i) for i in range(BANKS * SLOTS)])
+        self.r_to.connect("notify::selected", lambda *_: self.r_to_check.set_active(True))
+        to_row.append(self.r_to_check)
+        to_row.append(self.r_to)
+        self.r_to_reveal = Gtk.Revealer(child=to_row)
+        self.r_box.append(self.r_to_reveal)
+        page.append(self.r_box)
+
+        self.s_note = label("", "am4-dim", visible=False)
+        page.append(self.s_note)
+        self.s_hint = label("", "am4-dim", xalign=1, hexpand=True)
+        self.s_start = Gtk.Button(label="Start", halign=Gtk.Align.END, visible=False)
+        self.s_start.add_css_class("am4-big")
+        self.s_start.connect("clicked", self.on_send)
+        footer = hbox(12)
+        footer.append(self.s_hint)
+        footer.append(self.s_start)
+        return page, footer
+
+    def choose_send_file(self, *_):
+        dlg = Gtk.FileDialog(title="Choose a .syx file")
+        flt = Gtk.FileFilter(name="SysEx files (*.syx)")
+        flt.add_pattern("*.syx")
+        flt.add_pattern("*.SYX")
+        lst = Gio.ListStore.new(Gtk.FileFilter)
+        lst.append(flt)
+        dlg.set_filters(lst)
+        start = os.path.dirname(self.send_file) if self.send_file else self.cfg.get("send_dir", HERE)
+        if os.path.isdir(start):
+            dlg.set_initial_folder(Gio.File.new_for_path(start))
+
+        def done(d, res):
+            try:
+                f = d.open_finish(res)
+            except GLib.Error:
+                return
+            if f:
+                self.load_send_file(f.get_path())
+
+        dlg.open(self, None, done)
+
+    def on_drop(self, _target, value, _x, _y):
+        self.drop.remove_css_class("am4-drop-hover")
+        files = value.get_files()
+        if files and files[0].get_path():
+            self.load_send_file(files[0].get_path())
+            return True
+        return False
+
+    def capture(self, tool, args, then):
+        """Run a quick tool in the background and hand its output to then(rc, out)."""
+        def work():
+            try:
+                p = subprocess.run([sys.executable, "-I", TOOL[tool]] + args, cwd=HERE,
+                                   capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                GLib.idle_add(then, p.returncode, p.stdout + p.stderr)
+            except OSError as e:
+                GLib.idle_add(then, 2, str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def load_send_file(self, path):
+        self.send_file = path
+        self.send_info = None
+        self.cfg["send_dir"] = os.path.dirname(path)
+        save_config(self.cfg)
+        self.drop.set_visible(False)
+        self.f_card.set_visible(True)
+        self.r_box.set_visible(False)
+        self.s_note.set_visible(False)
+        self.f_icon.set_from_icon_name("text-x-generic-symbolic")
+        self.f_title.set_text("Checking file…")
+        self.f_name.set_text(os.path.basename(path))
+        self.f_status.set_text("")
+        self.f_spinner.start()
+        self.checking = True
+        self.update_buttons()
+        self.capture("am4-syx-verify", ["--json", path], lambda rc, out: self.file_checked(path, rc, out))
+
+    def file_checked(self, path, rc, out):
+        if path != self.send_file:
+            return
+        try:
+            rep = json.loads(out)[0]
+        except (ValueError, IndexError):
+            rep = {"ok": False, "errors": [out.strip()[-300:] or "could not read the file"]}
+        kind = rep.get("kind") or ""
+        self.f_status.remove_css_class("am4-ok")
+        self.f_status.remove_css_class("am4-bad")
+        if not rep.get("ok"):
+            self.f_spinner.stop()
+            self.checking = False
+            self.f_icon.set_from_icon_name("dialog-error-symbolic")
+            self.f_title.set_text("This file can't be used")
+            errs = rep.get("errors") or ["unknown problem"]
+            self.f_status.set_text("✗ " + "; ".join(str(e) for e in errs[:2]))
+            self.f_status.add_css_class("am4-bad")
+            self.send_info = None
+            self.update_buttons()
+            return
+        msgs = rep.get("messages", 0)
+        if kind in ("firmware", "cab pack"):
+            self.f_spinner.stop()
+            self.checking = False
+            self.f_icon.set_from_icon_name("system-software-update-symbolic" if kind == "firmware"
+                                           else "audio-speakers-symbolic")
+            self.f_title.set_text("AM4 firmware" if kind == "firmware" else "Cab pack")
+            self.f_status.set_text(f"✓ File checked — {msgs:,} messages, about "
+                                   f"{duration(msgs * SEC_PER_UPLOAD_MSG)} to install")
+            self.f_status.add_css_class("am4-ok")
+            self.send_info = dict(kind=kind, messages=msgs)
+            self.s_note.set_text("Keep the AM4 connected and switched on until it finishes. "
+                                 "Your presets are not affected.")
+            self.s_note.set_visible(True)
+            self.update_buttons()
+        elif kind.startswith("backup"):
+            self.capture("am4-restore", [path], lambda rc2, out2: self.backup_listed(path, rep, rc2, out2))
+        else:
+            self.f_spinner.stop()
+            self.checking = False
+            self.f_icon.set_from_icon_name("dialog-question-symbolic")
+            self.f_title.set_text("Unknown file type")
+            self.f_status.set_text("The file is valid SysEx, but not firmware, a cab pack or an AM4 backup.")
+            self.update_buttons()
+
+    def backup_listed(self, path, rep, rc, out):
+        if path != self.send_file:
+            return
+        self.f_spinner.stop()
+        self.checking = False
+        self.f_icon.set_from_icon_name("document-save-symbolic")
+        has_system = "system" in rep.get("kind", "")
+        m = re.search(r": (\d+) preset\(s\): (.*)", out)
+        presets = parse_ranges(m.group(2)) if (rc == 0 and m) else []
+        parts = []
+        if presets:
+            parts.append(f"{len(presets)} preset{'s' if len(presets) != 1 else ''}")
+        if has_system:
+            parts.append("system settings")
+        self.f_title.set_text("Backup: " + " and ".join(parts))
+        self.f_status.add_css_class("am4-ok")
+        self.f_status.set_text("✓ File checked" + (f" — presets {ranges(presets)}" if presets else ""))
+        self.send_info = dict(kind="backup", presets=presets, system=has_system)
+        if presets:
+            self.r_grid.set_available(presets)
+            self.r_box.set_visible(True)
+            self.on_restore_mode()
+        if has_system:
+            self.s_note.set_text("System settings in backups can't be restored yet"
+                                 + ("; only the presets will be restored." if presets else "."))
+            self.s_note.set_visible(True)
+        self.update_buttons()
+
+    def on_restore_mode(self, *_):
+        some = self.r_some.get_active() or self.r_try.get_active()
+        self.r_grid.set_single(self.r_try.get_active())
+        self.r_reveal.set_reveal_child(some)
+        self.update_buttons()
+
+    def restore_choice(self):
+        info = self.send_info or {}
+        if self.r_all.get_active():
+            return "all", info.get("presets", [])
+        return ("try" if self.r_try.get_active() else "some"), self.r_grid.selected()
+
+    def on_send(self, *_):
+        info = self.send_info
+        if not info:
+            return
+        path = self.send_file
+        if info["kind"] in ("firmware", "cab pack"):
+            kind = info["kind"]
+            est = duration(info["messages"] * SEC_PER_UPLOAD_MSG)
+            self.confirm(f"Install this {kind}?",
+                         f"{os.path.basename(path)}\n\nThis takes about {est}. Do not disconnect or "
+                         "switch off the AM4 until it is finished.", "Install",
+                         lambda: self.start("am4-syx-send", [path, "--send", "--yes"] + self.device_args("upload"),
+                                            dict(kind="upload", title=f"Installing {kind}", what=kind,
+                                                 subtitle=os.path.basename(path), risky=True)))
+            return
+        mode, sel = self.restore_choice()
+        if mode == "try":
+            p = name(sel[0])
+            self.start("am4-restore", [path, "--edit-buffer", p, "--send", "--yes"] + self.device_args("restore"),
+                       dict(kind="try", title=f"Loading {p}", what=p))
+            return
+        args = [path]
+        if mode == "all":
+            args += ["--all-presets"]
+            targets = sel
+            desc = f"all {len(sel)} presets ({ranges(sel)})"
+        else:
+            args += ["--presets"] + [name(i) for i in sel]
+            targets = sel
+            desc = f"{len(sel)} preset{'s' if len(sel) != 1 else ''}: {ranges(sel)}"
+            if len(sel) == 1 and self.r_to_check.get_active():
+                to = self.r_to.get_selected()
+                args += ["--to", name(to)]
+                targets = [to]
+                desc = f"preset {name(sel[0])} from the file into slot {name(to)}"
+        est = duration(max(5, len(sel) * SEC_PER_PRESET_RESTORE))
+        self.confirm(f"Replace {len(targets)} preset{'s' if len(targets) != 1 else ''} on the AM4?",
+                     f"Restoring {desc}.\n\nThe presets now in those slots are saved to a safety backup first, "
+                     f"and every restored preset is read back and checked. About {est}.",
+                     "Restore",
+                     lambda: self.start("am4-restore", args + ["--send", "--yes"] + self.device_args("restore"),
+                                        dict(kind="restore", title="Restoring presets", what=desc,
+                                             count=len(targets))))
+
+    # ------------------------------------------------------------ button states
+
+    def update_buttons(self, *_):
+        if not hasattr(self, "s_start"):
+            return
+        need_dev = "" if self.device_ok else "Connect the AM4 to continue."
+        # backup page
+        if hasattr(self, "b_reveal"):
+            self.b_reveal.set_reveal_child(self.b_some.get_active())
+            hint = need_dev
+            if not hint and self.b_some.get_active() and not self.b_grid.selected():
+                hint = "Choose at least one preset."
+            self.b_hint.set_text(hint)
+            self.b_start.set_sensitive(not hint)
+        # send page
+        info = self.send_info
+        self.s_start.remove_css_class("suggested-action")
+        self.s_start.remove_css_class("destructive-action")
+        if not info:
+            self.s_start.set_visible(False)
+            self.s_hint.set_text("")
+            self.r_to_reveal.set_reveal_child(False)
+            return
+        hint = ""
+        if info["kind"] in ("firmware", "cab pack"):
+            label_ = "Install firmware" if info["kind"] == "firmware" else "Install cab pack"
+            self.s_start.add_css_class("suggested-action")
+        elif info.get("presets"):
+            mode, sel = self.restore_choice()
+            self.r_to_reveal.set_reveal_child(mode == "some" and len(sel) == 1)
+            if mode == "try":
+                label_ = f"Load {name(sel[0])}" if sel else "Load preset"
+                hint = "" if sel else "Pick the preset to try."
+                self.s_start.add_css_class("suggested-action")
+            else:
+                n = len(sel)
+                label_ = f"Restore {n} preset{'s' if n != 1 else ''}"
+                hint = "" if n else "Choose at least one preset."
+                self.s_start.add_css_class("destructive-action")
+        else:
+            self.s_start.set_visible(False)
+            self.s_hint.set_text("")
+            return
+        self.s_start.set_label(label_)
+        self.s_start.set_visible(True)
+        hint = hint or need_dev
+        self.s_hint.set_text(hint)
+        self.s_start.set_sensitive(not hint)
+
+    # ------------------------------------------------------------ progress page
+
+    def progress_page(self):
+        page = vbox(14)
+        self.p_title = label("", "am4-title")
+        self.p_what = label("", "am4-dim")
+        page.append(self.p_title)
+        page.append(self.p_what)
+        self.p_bar = Gtk.ProgressBar(margin_top=10)
+        page.append(self.p_bar)
+        row = hbox(8)
+        self.p_phase = label("", hexpand=True)
+        self.p_eta = label("", "am4-dim", xalign=1, wrap=False)
+        row.append(self.p_phase)
+        row.append(self.p_eta)
+        page.append(row)
+        self.p_warn = label("", "am4-dim")
+        page.append(self.p_warn)
+        self.p_stop = Gtk.Button(label="Stop", halign=Gtk.Align.END)
+        self.p_stop.connect("clicked", self.on_stop)
+        page.append(self.p_stop)
+        exp = Gtk.Expander(label="Details")
+        self.text = Gtk.TextView(editable=False, cursor_visible=False, monospace=True,
+                                 wrap_mode=Gtk.WrapMode.WORD_CHAR)
+        self.buf = self.text.get_buffer()
+        self.line_start = self.buf.create_mark(None, self.buf.get_end_iter(), True)
+        sw = Gtk.ScrolledWindow(min_content_height=200)
+        sw.set_child(self.text)
+        exp.set_child(sw)
+        self.details = exp
+        page.append(exp)
+        return page
+
+    def write(self, text):
+        for piece in re.split(r"(\r|\n)", text):
+            if piece == "\n":
+                self.buf.insert(self.buf.get_end_iter(), "\n")
+                self.buf.move_mark(self.line_start, self.buf.get_end_iter())
+                self.cr = False
+            elif piece == "\r":
+                self.cr = True
+            elif piece:
+                if self.cr:
+                    self.buf.delete(self.buf.get_iter_at_mark(self.line_start), self.buf.get_end_iter())
+                    self.cr = False
+                self.buf.insert(self.buf.get_end_iter(), piece)
+        self.text.scroll_to_mark(self.buf.get_insert(), 0, False, 0, 0)
+        self.buf.place_cursor(self.buf.get_end_iter())
+
+    PROGRESS = re.compile(r"(\d+)/(\d+)\s.*?elapsed\s+(.+?)\s+left ~(.+?)\s*$")
+
+    def parse(self, text):
+        self.parse_buf += text
+        parts = re.split(r"[\r\n]", self.parse_buf)
+        self.parse_buf = parts[-1]
+        for seg in parts[:-1] + [parts[-1]]:
+            seg = seg.strip()
+            if not seg:
+                continue
+            m = self.PROGRESS.search(seg)
+            if m:
+                i, n = int(m.group(1)), int(m.group(2))
+                self.fraction = i / n
+                self.p_bar.set_fraction(self.fraction)
+                self.p_eta.set_text(f"about {m.group(4)} left" if i < n else "")
+                unit = "presets" if self.task["kind"] in ("backup", "restore") else "messages"
+                if self.task["kind"] == "restore" and self.phase == "verify":
+                    continue
+                self.p_phase.set_text(f"{i:,} of {n:,} {unit}")
+                continue
+            if seg.startswith("ERROR:"):
+                self.task["error"] = seg[6:].strip()
+            elif seg.startswith(("Already written", "Partly sent", "The previous contents", "am4-restore ")):
+                self.task.setdefault("extra", []).append(seg)
+            elif seg.startswith("Safety backup"):
+                self.phase = "safety"
+                self.p_phase.set_text("Saving the current presets first…")
+                m2 = re.search(r"saved to (\S+\.syx)", seg)
+                if m2:
+                    self.task["safety"] = os.path.join(HERE, m2.group(1))
+            elif seg.startswith("Reading back"):
+                self.phase = "verify"
+                self.fraction = None
+                self.p_phase.set_text("Checking what the AM4 stored…")
+                self.p_eta.set_text("")
+            elif seg.startswith("system settings"):
+                self.p_phase.set_text("Reading system settings…")
+            elif seg.startswith("Read-back: all"):
+                self.task["verified"] = True
+            elif seg.startswith("READ-BACK DIFFERS"):
+                self.task["error"] = seg
+            elif seg.startswith("retrying") or "retrying in" in seg:
+                self.task.setdefault("retries", 0)
+                self.task["retries"] += 1
+
+    def pulse(self):
+        if not self.proc:
+            return False
+        if self.fraction is None:
+            self.p_bar.pulse()
+        return True
+
+    # ------------------------------------------------------------ running
+
+    def start(self, tool, args, task):
+        if self.proc:
+            return
+        self.task = task
+        self.fraction = None
+        self.phase = None
+        self.parse_buf = ""
+        self.cr = False
+        self.buf.set_text("")
+        self.buf.move_mark(self.line_start, self.buf.get_end_iter())
+        self.p_title.set_text(task["title"] + "…")
+        self.p_what.set_text(task.get("subtitle") or task.get("what", "").capitalize())
+        self.p_phase.set_text("Starting…")
+        self.p_eta.set_text("")
+        self.p_bar.set_fraction(0)
+        self.p_bar.set_pulse_step(0.04)
+        self.p_warn.set_text("Keep the AM4 connected and switched on." if task["kind"] != "backup" else "")
+        self.p_stop.set_sensitive(True)
+        self.details.set_expanded(False)
+        self.go("progress")
+        cmd = [sys.executable, "-I", "-u", TOOL[tool]] + args
+        self.write("$ " + " ".join(GLib.shell_quote(c) for c in [tool] + args) + "\n")
+        try:
+            self.proc = subprocess.Popen(cmd, cwd=HERE, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                         stderr=subprocess.STDOUT, start_new_session=True)
+        except OSError as e:
+            self.task["error"] = f"could not start {tool}: {e}"
+            self.finished(2)
+            return
+        GLib.timeout_add(100, self.pulse)
+
+        def reader(proc):
+            dec = codecs.getincrementaldecoder("utf-8")("replace")
+            fd = proc.stdout.fileno()
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                s = dec.decode(chunk)
+                GLib.idle_add(self.feed, s)
+            GLib.idle_add(self.finished, proc.wait())
+
+        threading.Thread(target=reader, args=(self.proc,), daemon=True).start()
+
+    def feed(self, s):
+        self.write(s)
+        self.parse(s)
+        return False
+
+    def on_stop(self, *_):
+        if not self.proc:
+            return
+
+        def stop():
+            if self.proc:
+                self.proc.send_signal(signal.SIGINT)
+                self.p_phase.set_text("Stopping…")
+                self.p_stop.set_sensitive(False)
+
+        if self.task.get("risky"):
+            self.confirm("Stop the installation?",
+                         "Stopping part-way leaves the AM4 without a complete update. You would need to "
+                         "send the file again from the start.", "Stop", stop)
+        else:
+            stop()
+
+    def on_close(self, *_):
+        if self.proc:
+            self.alert("Still working", "Wait for the current task to finish, or press Stop first.")
+            return True
+        return False
+
+    # ------------------------------------------------------------ result page
+
+    def result_page(self):
+        page = vbox(14)
+        self.res_icon = icon("emblem-ok-symbolic", 72)
+        self.res_icon.set_halign(Gtk.Align.CENTER)
+        page.append(self.res_icon)
+        self.res_title = label("", "am4-title", xalign=0.5)
+        page.append(self.res_title)
+        self.res_text = label("", xalign=0.5, justify=Gtk.Justification.CENTER)
+        page.append(self.res_text)
+        btns = hbox(10, halign=Gtk.Align.CENTER, margin_top=10)
+        self.res_folder = Gtk.Button(label="Show file")
+        self.res_folder.connect("clicked", lambda *_: self.open_folder(HERE, self.res_file))
+        self.res_details = Gtk.Button(label="Details")
+        self.res_details.connect("clicked", lambda *_: (self.details.set_expanded(True),
+                                                        self.go("progress"), self.back_btn.set_visible(True)))
+        done = Gtk.Button(label="Done")
+        done.add_css_class("suggested-action")
+        done.add_css_class("am4-big")
+        done.connect("clicked", lambda *_: self.go("home"))
+        btns.append(self.res_folder)
+        btns.append(self.res_details)
+        btns.append(done)
+        page.append(btns)
+        return page
+
+    def finished(self, rc):
+        self.proc = None
+        t = self.task
+        self.res_file = None
+        for c in ("am4-ok", "am4-bad"):
+            self.res_icon.remove_css_class(c)
+        if rc == 0:
+            self.res_icon.set_from_icon_name("emblem-ok-symbolic")
+            self.res_icon.add_css_class("am4-ok")
+            kind = t["kind"]
+            if kind == "backup":
+                self.res_title.set_text("Backup complete")
+                self.res_text.set_text(f"Saved {t['what']} to\n{t['output']}")
+                self.res_file = t["output"]
+            elif kind == "restore":
+                self.res_title.set_text("Presets restored")
+                msg = f"Restored {t['what']}."
+                if t.get("verified"):
+                    msg += "\nEvery preset was read back and matches the file."
+                if t.get("safety"):
+                    msg += f"\n\nThe presets that were there before are saved in\n{t['safety']}"
+                    self.res_file = t["safety"]
+                self.res_text.set_text(msg)
+            elif kind == "try":
+                self.res_title.set_text(f"{t['what']} is loaded")
+                self.res_text.set_text("The preset is in the AM4's edit buffer. Nothing was saved; "
+                                       "store it on the AM4 if you want to keep it.")
+            else:
+                self.res_title.set_text("Installation complete")
+                self.res_text.set_text(f"The AM4 accepted the whole {t['what']}.\n"
+                                       "Follow any instructions shown on the AM4's display.")
+        else:
+            self.res_icon.set_from_icon_name("dialog-error-symbolic" if rc != 130 else "process-stop-symbolic")
+            self.res_icon.add_css_class("am4-bad")
+            self.res_title.set_text("Stopped" if rc == 130 else "Something went wrong")
+            lines = [t.get("error") or ("Stopped before it finished." if rc == 130
+                                        else f"The tool ended with exit status {rc}.")]
+            lines += t.get("extra", [])
+            if t["kind"] == "upload":
+                lines.append("\nSend the file again to complete the installation.")
+            self.res_text.set_text("\n".join(lines))
+            if t.get("safety"):
+                self.res_file = t["safety"]
+        self.res_folder.set_visible(bool(self.res_file))
+        self.go("result")
+        return False
+
+
+class App(Gtk.Application):
+    def __init__(self):
+        flags = Gio.ApplicationFlags.NON_UNIQUE if os.environ.get("AM4_GUI_SELFTEST") else 0
+        super().__init__(application_id="local.am4tools.gui", flags=flags)
+
+    def do_activate(self):
+        win = self.get_active_window() or Window(self)
+        if os.environ.get("AM4_GUI_SELFTEST"):
+            self_test(self, win)
+            return
+        win.present()
+
+
+# ---------------------------------------------------------------- self-test (developer use)
+
+def self_test(app, win):
+    """AM4_GUI_SELFTEST=<backup.syx> [AM4_GUI_SHOTS=<dir>]: check parsing, load a file, take screenshots."""
+    assert parse_ranges("A1-B2, C4") == [0, 1, 2, 3, 4, 5, 11]
+    assert ranges([0, 1, 2, 3, 4, 5, 11]) == "A1–B2, C4"
+    shots = os.environ.get("AM4_GUI_SHOTS")
+    app.hold()
+    win.present()
+    steps = []
+
+    def shot(tag):
+        if not shots:
+            return
+        w, h = win.get_width(), win.get_height()
+        snap = Gtk.Snapshot()
+        Gtk.WidgetPaintable.new(win).snapshot(snap, w, h)
+        node = snap.to_node()
+        tex = win.get_renderer().render_texture(node, None)
+        tex.save_to_png(os.path.join(shots, f"{tag}.png"))
+        print("shot", tag)
+
+    def step_home():
+        shot("1-home")
+        win.go("backup")
+        win.b_some.set_active(True)
+        for i in (0, 1, 90):
+            win.b_grid.buttons[i].set_active(True)
+
+    def step_backup():
+        shot("2-backup")
+        win.go("send")
+        win.load_send_file(os.environ["AM4_GUI_SELFTEST"])
+
+    def step_send():
+        assert win.send_info and win.send_info["kind"] == "backup", (win.f_title.get_text(), win.f_status.get_text())
+        print("send page:", win.f_title.get_text(), "|", win.f_status.get_text(), "|", win.s_start.get_label())
+        shot("3-send-backup")
+        win.r_some.set_active(True)
+        win.r_grid.buttons[8].set_active(True)
+
+    def step_send2():
+        print("chosen one preset:", win.s_start.get_label(), "| to-slot shown:", win.r_to_reveal.get_reveal_child())
+        shot("4-send-choose")
+        # simulate a progress run without a device
+        win.task = dict(kind="upload", title="Installing firmware", what="firmware", risky=True)
+        win.fraction, win.phase, win.parse_buf, win.cr = None, None, "", False
+        win.p_title.set_text("Installing firmware…")
+        win.p_what.set_text("AM4_firmware_v3p00_Beta4.syx")
+        win.p_warn.set_text("Keep the AM4 connected and switched on.")
+        win.go("progress")
+        win.feed("\r  2817/7513 ( 37.5 %)  elapsed 2 min 31 s  left ~4 min 12 s     ")
+        print("progress:", round(win.fraction, 3), "|", win.p_phase.get_text(), "|", win.p_eta.get_text())
+
+    def step_progress():
+        shot("5-progress")
+        win.task.update(error=None)
+        win.finished(0)
+
+    def step_result():
+        shot("6-result")
+        win.task = dict(kind="restore", title="Restoring presets", what="1 preset: C1")
+        win.parse_buf = ""
+        win.feed("Safety backup of 1 slot(s) ... saved to AM4-before-restore-x.syx\n"
+                 "\nERROR: C1 -> C1: AM4 rejected message 6/6 (fn 0x79): 0x1C Flash write failed\n"
+                 "Already written (0): \nPartly sent, may be incomplete: C1\n")
+        win.finished(1)
+
+    def step_fail():
+        shot("7-failed")
+        print("failure text:", win.res_text.get_text().splitlines()[0])
+        win.proc = None
+        app.quit()
+
+    steps = [step_home, step_backup, step_send, step_send2, step_progress, step_result, step_fail]
+
+    def tick():
+        if win.checking:
+            return True       # wait for the background file check
+        if steps:
+            steps.pop(0)()
+            return bool(steps)
+        return False
+
+    GLib.timeout_add(900, tick)
+
+
+if __name__ == "__main__":
+    missing = [p for p in TOOL.values() if not os.path.isfile(p)]
+    if missing:
+        sys.exit("missing tools: " + ", ".join(missing))
+    sys.exit(App().run(sys.argv[:1]))

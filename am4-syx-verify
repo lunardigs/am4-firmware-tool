@@ -1,0 +1,372 @@
+#!/usr/bin/env python3
+"""am4-syx-verify: check a Fractal Audio AM4 .syx file offline, before it goes near a device.
+
+The format was worked out from AM4-Edit 1.01.00 (Fractal-Bot) and checked
+against real firmware and cab-pack files:
+
+  Every message:  F0 00 01 74 <model> <function> <payload...> <cksum> F7
+                  cksum = XOR of every byte from F0 to the end of the payload, & 0x7F
+
+  Block upload (firmware and cab packs) is one BEGIN, N DATA and one END message:
+    BEGIN  payload: 00, then the unpacked image size as 4 septets, little-endian
+    DATA   payload: length as 2 septets LE (480), then that many 7-bit septets
+                    (an MSB-first bitstream: 8 septets carry 7 bytes)
+    END    payload: XOR of every unpacked image byte, as septets LE
+
+  function codes:  firmware  0x7D / 0x7E / 0x7F
+                   cab pack  0x5D / 0x5E / 0x5F
+
+This tool only reads files. It never opens a MIDI port.
+Exit status: 0 = valid, 1 = problems found, 2 = usage or I/O error.
+"""
+
+import argparse
+import json
+import sys
+from collections import Counter
+
+FRACTAL_ID = b"\x00\x01\x74"
+MODEL_NAMES = {0x15: "AM4"}
+BLOCK_KINDS = {
+    (0x7D, 0x7E, 0x7F): "firmware",
+    (0x5D, 0x5E, 0x5F): "cab pack",
+}
+MAX_LISTED = 10  # problems of one kind listed before summarising
+
+
+class Report:
+    def __init__(self, path):
+        self.path = path
+        self.errors = []
+        self.warnings = []
+        self.info = {}
+        self._counts = Counter()
+
+    def error(self, key, msg):
+        self._counts[key] += 1
+        if self._counts[key] <= MAX_LISTED:
+            self.errors.append(msg)
+        elif self._counts[key] == MAX_LISTED + 1:
+            self.errors.append(f"(further '{key}' errors not listed)")
+
+    def warn(self, msg):
+        self.warnings.append(msg)
+
+    def finish(self):
+        for key, n in self._counts.items():
+            if n > MAX_LISTED:
+                self.errors.append(f"{key}: {n} occurrences in total")
+
+    @property
+    def ok(self):
+        return not self.errors
+
+
+def split_messages(data, rep):
+    """Return a list of (offset, message bytes). Report anything outside F0..F7."""
+    msgs = []
+    i, n = 0, len(data)
+    while i < n:
+        if data[i] != 0xF0:
+            j = data.find(b"\xf0", i)
+            j = n if j < 0 else j
+            rep.error("stray", f"offset {i}: {j - i} byte(s) outside any SysEx message")
+            i = j
+            continue
+        end = data.find(b"\xf7", i + 1)
+        nxt = data.find(b"\xf0", i + 1)
+        if end < 0 or (0 <= nxt < end):
+            stop = n if nxt < 0 else nxt
+            rep.error("unterminated", f"offset {i}: message has no F7 terminator")
+            i = stop
+            continue
+        msgs.append((i, data[i:end + 1]))
+        i = end + 1
+    return msgs
+
+
+def septets_le(bs):
+    return sum(b << (7 * k) for k, b in enumerate(bs))
+
+
+def unpack_bitstream(septets, out):
+    """Append bytes decoded from an MSB-first 7-bit bitstream. Return (bits_left, value)."""
+    acc = nbits = 0
+    for s in septets:
+        acc = (acc << 7) | s
+        nbits += 7
+        if nbits >= 8:
+            nbits -= 8
+            out.append((acc >> nbits) & 0xFF)
+            acc &= (1 << nbits) - 1
+    return nbits, acc
+
+
+def check_messages(msgs, rep, expect_model):
+    models = Counter()
+    funcs = Counter()
+    for off, m in msgs:
+        if len(m) < 8:
+            rep.error("short", f"offset {off}: message only {len(m)} bytes long")
+            continue
+        if m[1:4] != FRACTAL_ID:
+            rep.error("id", f"offset {off}: not a Fractal Audio message (ID {m[1:4].hex(' ')})")
+            continue
+        if any(b & 0x80 for b in m[1:-1]):
+            rep.error("highbit", f"offset {off}: data byte with high bit set")
+        models[m[4]] += 1
+        funcs[m[5]] += 1
+        x = 0
+        for b in m[:-2]:
+            x ^= b
+        if (x & 0x7F) != m[-2]:
+            rep.error("checksum",
+                      f"offset {off}: bad checksum (fn 0x{m[5]:02X}: has 0x{m[-2]:02X}, expected 0x{x & 0x7F:02X})")
+    if len(models) > 1:
+        rep.error("model", "messages for more than one model: " +
+                  ", ".join(f"0x{k:02X} x{v}" for k, v in models.items()))
+    if models:
+        model = models.most_common(1)[0][0]
+        rep.info["model"] = f"0x{model:02X} ({MODEL_NAMES.get(model, 'unknown')})"
+        if expect_model is not None and model != expect_model:
+            rep.error("model", f"file is for model 0x{model:02X}, expected 0x{expect_model:02X}")
+    rep.info["functions"] = {f"0x{k:02X}": v for k, v in sorted(funcs.items())}
+    return funcs
+
+
+def check_block_upload(msgs, rep, codes, image_out):
+    begin_fn, data_fn, end_fn = codes
+    fns = [m[5] for _, m in msgs if len(m) >= 8]
+    if fns.count(begin_fn) != 1 or fns.count(end_fn) != 1:
+        rep.error("structure", f"need exactly one BEGIN (0x{begin_fn:02X}) and one END (0x{end_fn:02X})")
+        return
+    if fns[0] != begin_fn:
+        rep.error("structure", "first message is not BEGIN")
+    if fns[-1] != end_fn:
+        rep.error("structure", "last message is not END")
+    other = sorted({f for f in fns if f not in codes})
+    if other:
+        rep.error("structure", "unexpected function codes inside block upload: " +
+                  ", ".join(f"0x{f:02X}" for f in other))
+
+    begin = next(m for _, m in msgs if m[5] == begin_fn)
+    end = next(m for _, m in msgs if m[5] == end_fn)
+    bp, ep = begin[6:-2], end[6:-2]
+    if len(bp) != 5 or bp[0] != 0:
+        rep.error("begin", f"BEGIN payload has unexpected layout: {bp.hex(' ')}")
+        return
+    size = septets_le(bp[1:])
+    want_xor = septets_le(ep)
+    rep.info["declared_image_size"] = size
+    rep.info["declared_xor"] = f"0x{want_xor:02X}"
+
+    image = bytearray()
+    pending = []
+    blocks = 0
+    for off, m in msgs:
+        if m[5] != data_fn:
+            continue
+        blocks += 1
+        p = m[6:-2]
+        if len(p) < 2:
+            rep.error("data", f"offset {off}: DATA block has no length field")
+            continue
+        n = septets_le(p[:2])
+        body = p[2:]
+        if n != len(body):
+            rep.error("data", f"offset {off}: length field says {n}, block holds {len(body)}")
+        pending.append(body)
+    rep.info["data_blocks"] = blocks
+    if blocks and len({len(b) for b in pending}) > 1:
+        rep.warn("DATA blocks are not all the same size")
+
+    nbits, rest = unpack_bitstream(b"".join(pending), image)
+    rep.info["unpacked_bytes"] = len(image)
+    if len(image) < size:
+        rep.error("size", f"data holds {len(image)} bytes, BEGIN declares {size} (file truncated?)")
+        return
+    if any(image[size:]) or rest:
+        rep.warn(f"{len(image) - size} padding byte(s) after the image are not all zero")
+    img = bytes(image[:size])
+    x = 0
+    for b in img:
+        x ^= b
+    rep.info["computed_xor"] = f"0x{x:02X}"
+    if x != want_xor:
+        rep.error("xor", f"image XOR is 0x{x:02X}, END declares 0x{want_xor:02X}")
+    head = img[:4]
+    rep.info["image_start"] = (repr(head.decode("ascii")) if all(0x20 <= b < 0x7F for b in head)
+                               else head.hex(" "))
+    if image_out:
+        with open(image_out, "wb") as fh:
+            fh.write(img)
+        rep.info["image_written_to"] = image_out
+
+
+# Backup data comes as word blocks: HEADER, DATA..., FOOTER.
+#   HEADER payload ends with the word count as 3 septets LE (presets: 2 extra septets first)
+#   DATA   payload: word count as 2 septets LE, then 3 septets LE per 16-bit word
+#   FOOTER payload: XOR of all 16-bit words, 3 septets LE
+# Confirmed on a real AM4 (preset A1 and system reply, 2026-12-09).
+WORD_KINDS = {
+    (0x77, 0x78, 0x79): "presets",
+    (0x51, 0x52, 0x53): "system",
+}
+
+
+def check_word_group(group):
+    """group: list of messages HEADER, DATA..., FOOTER. Return an error string or None."""
+    if len(group) < 3:
+        return "block has fewer than 3 messages"
+    head, datas, foot = group[0], group[1:-1], group[-1]
+    codes = next((c for c in WORD_KINDS if c[0] == head[5]), None)
+    if codes is None or foot[5] != codes[2] or any(d[5] != codes[1] for d in datas):
+        return "messages in block are out of order"
+    hp, fp = head[6:-2], foot[6:-2]
+    if len(hp) < 3 or len(fp) < 3:
+        return "header or footer too short"
+    declared = septets_le(hp[-3:])
+    words = []
+    for d in datas:
+        p = d[6:-2]
+        if len(p) < 2:
+            return "data message without count"
+        n = septets_le(p[:2])
+        body = p[2:]
+        if len(body) != 3 * n:
+            return f"data message says {n} words but holds {len(body) / 3:g}"
+        words += [septets_le(body[i:i + 3]) for i in range(0, len(body), 3)]
+    if len(words) != declared:
+        return f"header declares {declared} words, data holds {len(words)}"
+    x = 0
+    for w in words:
+        x ^= w
+    if x != septets_le(fp[:3]):
+        return f"word XOR is 0x{x:04X}, footer says 0x{septets_le(fp[:3]):04X}"
+    return None
+
+
+def check_word_blocks(msgs, rep):
+    groups = Counter()
+    cur = None
+    for off, m in msgs:
+        fn = m[5]
+        codes = next((c for c in WORD_KINDS if fn in c), None)
+        if codes is None:
+            continue
+        if fn == codes[0]:
+            if cur:
+                rep.error("block", f"offset {cur[0]}: block has no footer")
+            cur = (off, [m])
+        elif cur is None:
+            rep.error("block", f"offset {off}: fn 0x{fn:02X} outside a block")
+        else:
+            cur[1].append(m)
+            if fn == codes[2]:
+                err = check_word_group(cur[1])
+                if err:
+                    rep.error("block", f"offset {cur[0]}: {err}")
+                groups[WORD_KINDS[codes]] += 1
+                cur = None
+    if cur:
+        rep.error("block", f"offset {cur[0]}: block has no footer")
+    rep.info["blocks"] = ", ".join(f"{k} x{v}" for k, v in groups.items())
+
+
+def verify(path, expect_model, image_out):
+    rep = Report(path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    rep.info["file_bytes"] = len(data)
+    msgs = split_messages(data, rep)
+    rep.info["messages"] = len(msgs)
+    if not msgs:
+        rep.error("empty", "no SysEx messages found")
+        rep.finish()
+        return rep
+    funcs = check_messages(msgs, rep, expect_model)
+    kind = None
+    for codes, name in BLOCK_KINDS.items():
+        if codes[0] in funcs or codes[2] in funcs:
+            kind = name
+            rep.info["kind"] = name
+            check_block_upload(msgs, rep, codes, image_out)
+            break
+    if kind is None:
+        found = [name for codes, name in WORD_KINDS.items() if codes[0] in funcs]
+        if found:
+            kind = " + ".join(found)
+            rep.info["kind"] = f"backup ({kind})"
+            check_word_blocks(msgs, rep)
+            if image_out:
+                rep.warn("--image only applies to firmware and cab-pack files; nothing written")
+    if kind is None:
+        rep.info["kind"] = "other (framing and checksums checked only)"
+        if image_out:
+            rep.warn("--image only applies to firmware and cab-pack files; nothing written")
+    rep.finish()
+    return rep
+
+
+def print_text(rep):
+    print(f"{rep.path}")
+    for k, v in rep.info.items():
+        if k == "functions":
+            v = ", ".join(f"{f} x{c}" for f, c in v.items())
+        print(f"  {k.replace('_', ' ')}: {v}")
+    for w in rep.warnings:
+        print(f"  WARNING: {w}")
+    for e in rep.errors:
+        print(f"  ERROR: {e}")
+    print("  RESULT: " + ("OK" if rep.ok else f"FAILED ({len(rep.errors)} problem(s) listed)"))
+
+
+def parse_model(s):
+    try:
+        v = int(s, 0)
+    except ValueError:
+        raise argparse.ArgumentTypeError("model must be a number, e.g. 0x15")
+    if not 0 <= v <= 0x7F:
+        raise argparse.ArgumentTypeError("model must be 0x00-0x7F")
+    return v
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Verify Fractal Audio AM4 .syx files (firmware, cab packs, others) offline.")
+    ap.add_argument("files", nargs="+", help=".syx file(s) to check")
+    ap.add_argument("--model", type=parse_model, default=0x15,
+                    help="expected model byte (default 0x15 = AM4)")
+    ap.add_argument("--any-model", action="store_true", help="do not check the model byte")
+    ap.add_argument("--image", metavar="PATH",
+                    help="write the unpacked image to PATH (single firmware/cab-pack file only)")
+    ap.add_argument("--json", action="store_true", help="print results as JSON")
+    args = ap.parse_args()
+    if args.image and len(args.files) != 1:
+        ap.error("--image needs exactly one input file")
+
+    expect = None if args.any_model else args.model
+    reports, status = [], 0
+    for path in args.files:
+        try:
+            rep = verify(path, expect, args.image)
+        except OSError as e:
+            print(f"{path}: {e.strerror}", file=sys.stderr)
+            status = 2
+            continue
+        reports.append(rep)
+        if not rep.ok and status == 0:
+            status = 1
+    if args.json:
+        print(json.dumps([{"file": r.path, "ok": r.ok, **r.info,
+                           "warnings": r.warnings, "errors": r.errors} for r in reports], indent=2))
+    else:
+        for i, r in enumerate(reports):
+            if i:
+                print()
+            print_text(r)
+    return status
+
+
+if __name__ == "__main__":
+    sys.exit(main())

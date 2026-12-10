@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""am4-backup: back up AM4 presets and system settings over ALSA raw MIDI.
+
+EXPERIMENTAL. Worked out by decompiling AM4-Edit 1.01.00 (Fractal-Bot backup,
+request builder at 0x140398b30). It only sends read requests; it never writes to
+the AM4. Try `probe` first.
+
+Requests (all F0 00 01 74 <model> <fn> ... <cksum> F7, model 0x15 = AM4):
+  preset   fn 0x03, payload <bank 0-25> <slot 0-3> 00   -> AM4-Edit expects 6 replies
+  system   fn 0x43, no payload                          -> reply count not fixed in the code;
+                                                           replies are collected until the AM4
+                                                           goes quiet
+The backup file is the replies saved one after another, as AM4-Edit does.
+Each request waits 3 s for its first reply and is retried up to 3 times, 1.5 s apart.
+
+Exit status: 0 = done, 1 = backup failed, 2 = usage or port error, 130 = interrupted.
+"""
+
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import time
+from collections import Counter
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _load(name, filename):
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, filename))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+verifier = _load("am4_syx_verify", "am4-syx-verify")
+sender = _load("am4_syx_send", "am4-syx-send")
+
+MODEL = 0x15
+FN_PRESET = 0x03
+FN_SYSTEM = 0x43
+PRESET_REPLIES = 6          # FUN_140340410 for model 0x14/0x15
+BANKS = 26                  # "Bank %c, patch %d (%d of 104)"
+SLOTS = 4
+FIRST_REPLY_TIMEOUT = 3.0   # AM4-Edit request timeout (3000 ms)
+IDLE_END = 0.6              # quiet time that ends an open-ended reply
+RETRIES = 3                 # AM4-Edit: 3 retries ...
+RETRY_DELAY = 1.5           # ... 1500 ms apart
+
+
+class BackupError(Exception):
+    pass
+
+
+def build(fn, payload=b"", model=MODEL):
+    m = bytearray([0xF0, 0x00, 0x01, 0x74, model, fn]) + bytes(payload)
+    x = 0
+    for b in m:
+        x ^= b
+    return bytes(m + bytes([x & 0x7F, 0xF7]))
+
+
+def preset_name(index):
+    return f"{chr(ord('A') + index // SLOTS)}{index % SLOTS + 1}"
+
+
+def parse_preset(text):
+    t = text.strip().upper()
+    if len(t) == 2 and "A" <= t[0] <= chr(ord("A") + BANKS - 1) and "1" <= t[1] <= str(SLOTS):
+        return (ord(t[0]) - ord("A")) * SLOTS + int(t[1]) - 1
+    raise argparse.ArgumentTypeError(f"preset must be A1-{chr(ord('A') + BANKS - 1)}{SLOTS}, e.g. C2")
+
+
+def preset_request(index, model=MODEL):
+    return build(FN_PRESET, bytes([index // SLOTS, index % SLOTS, 0]), model)
+
+
+class Device:
+    def __init__(self, port, log, model):
+        self.midi = sender.RawMidi(port, log)
+        self.log = log
+        self.model = model
+
+    def close(self):
+        self.midi.close()
+
+    def request(self, msg, expect):
+        """Send msg and collect the replies. expect=None: read until the AM4 is quiet."""
+        fn = msg[5]
+        self.midi.drain_input()
+        self.midi.write(msg)
+        replies = []
+        deadline = time.monotonic() + FIRST_REPLY_TIMEOUT
+        while True:
+            if expect is not None and len(replies) >= expect:
+                # catch anything extra that follows straight away
+                extra = self.midi.next_sysex(time.monotonic() + 0.15)
+                if extra is not None:
+                    replies.append(extra)
+                    continue
+                break
+            r = self.midi.next_sysex(deadline)
+            if r is None:
+                break
+            if len(r) < 8 or r[1:4] != verifier.FRACTAL_ID or r[4] != self.model:
+                self.log.note("ignored message from another device/model")
+                continue
+            if r[5] == sender.ACK_FN and len(r) >= 10 and r[6] == fn:
+                status = r[7]
+                text = sender.DEVICE_ERRORS.get(status, f"unknown error {status}")
+                raise BackupError(f"AM4 refused request fn 0x{fn:02X}: 0x{status:02X} {text}")
+            replies.append(r)
+            if expect is None:
+                deadline = time.monotonic() + IDLE_END
+            else:
+                deadline = time.monotonic() + FIRST_REPLY_TIMEOUT
+        return replies
+
+    def request_retry(self, msg, expect, what):
+        for attempt in range(RETRIES + 1):
+            replies = self.request(msg, expect)
+            ok = bool(replies) if expect is None else len(replies) == expect
+            got = f"got {len(replies)} repl{'y' if len(replies) == 1 else 'ies'}"
+            want = "" if expect is None else f", expected {expect}"
+            if ok:
+                err = verifier.check_word_group(replies)
+                if err is None:
+                    return replies
+                got, want = f"reply failed its check ({err})", ""
+            self.log.note(f"{what}: {got}{want} (attempt {attempt + 1})")
+            if attempt < RETRIES:
+                sys.stderr.write(f"\n  {what}: {got}{want}; retrying in {RETRY_DELAY:g} s\n")
+                time.sleep(RETRY_DELAY)
+        raise BackupError(f"{what}: {got}{want} after {RETRIES} retries")
+
+
+def describe(replies):
+    c = Counter(r[5] for r in replies)
+    return ", ".join(f"0x{f:02X} x{n}" for f, n in sorted(c.items()))
+
+
+def write_atomic(path, data):
+    tmp = path + ".part"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+
+
+def progress(i, total, label, t0):
+    el = time.monotonic() - t0
+    eta = el / i * (total - i) if i else 0
+    sys.stderr.write(f"\r  {i}/{total} {label:<4} elapsed {sender.fmt_duration(el)}"
+                     f"  left ~{sender.fmt_duration(eta)}     ")
+    sys.stderr.flush()
+
+
+def run_backup(dev, what, presets, out_path, keep_partial):
+    collected = bytearray()
+    t0 = time.monotonic()
+    done = 0
+    try:
+        if what in ("system", "all"):
+            sys.stderr.write("  system settings ...")
+            r = dev.request_retry(build(FN_SYSTEM, model=dev.model), None, "system")
+            sys.stderr.write(f" {len(r)} messages ({describe(r)})\n")
+            collected += b"".join(r)
+        if what in ("presets", "all", "preset"):
+            for n, idx in enumerate(presets, 1):
+                r = dev.request_retry(preset_request(idx, dev.model), PRESET_REPLIES,
+                                      f"preset {preset_name(idx)}")
+                collected += b"".join(r)
+                done = n
+                progress(n, len(presets), preset_name(idx), t0)
+            if presets:
+                sys.stderr.write("\n")
+    except (BackupError, KeyboardInterrupt):
+        if keep_partial and collected:
+            write_atomic(out_path, bytes(collected))
+            sys.stderr.write(f"\nPartial backup ({done} preset(s)) written to {out_path}\n")
+        raise
+    write_atomic(out_path, bytes(collected))
+    return len(collected), time.monotonic() - t0
+
+
+def cmd_probe(dev, idx):
+    print(f"Probe: reading preset {preset_name(idx)} and the system settings. Nothing is written.")
+    for label, msg, expect in ((f"preset {preset_name(idx)}", preset_request(idx, dev.model), None),
+                               ("system", build(FN_SYSTEM, model=dev.model), None)):
+        print(f"\n{label}: sending {msg.hex(' ')}")
+        t = time.monotonic()
+        replies = dev.request(msg, expect)
+        dt = time.monotonic() - t
+        if not replies:
+            print(f"  no reply within {FIRST_REPLY_TIMEOUT:g} s")
+            continue
+        print(f"  {len(replies)} replies in {dt:.2f} s: {describe(replies)}")
+        for r in replies[:12]:
+            ck = 0
+            for b in r[:-2]:
+                ck ^= b
+            okck = "ok" if (ck & 0x7F) == r[-2] else "BAD CHECKSUM"
+            print(f"    fn 0x{r[5]:02X} {len(r):5d} B  {r[:10].hex(' ')} ...  checksum {okck}")
+        if len(replies) > 12:
+            print(f"    ... {len(replies) - 12} more")
+    print(f"\nAM4-Edit expects {PRESET_REPLIES} replies per preset.")
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Back up AM4 presets and system settings over ALSA raw MIDI (EXPERIMENTAL, read-only).")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("probe", help="read one preset and the system settings, show the replies, save nothing")
+    p.add_argument("preset", nargs="?", type=parse_preset, default=0, help="preset to read (default A1)")
+    for name, helptext in (("presets", "all 104 presets (A1-Z4)"),
+                           ("system", "system settings (Global, I/O, MIDI, Tuner, FC)"),
+                           ("all", "system settings and all presets, in one file")):
+        sp = sub.add_parser(name, help=helptext)
+        sp.add_argument("-o", "--output", help="output .syx (default: AM4-<what>-<date>.syx here)")
+        sp.add_argument("--partial", action="store_true", help="keep a partial file if the backup fails")
+    sp = sub.add_parser("preset", help="one or more presets, e.g. A1 C3")
+    sp.add_argument("names", nargs="+", type=parse_preset)
+    sp.add_argument("-o", "--output", help="output .syx")
+    sp.add_argument("--partial", action="store_true", help="keep a partial file if the backup fails")
+    for s in list(sub.choices.values()):
+        s.add_argument("--port", help="raw MIDI device (default: auto-detect AM4)")
+        s.add_argument("--log", metavar="PATH", help="record all MIDI traffic to PATH")
+        s.add_argument("--model", type=verifier.parse_model, default=MODEL, help="model byte (default 0x15)")
+    args = ap.parse_args()
+
+    log = sender.Log(args.log)
+    dev = None
+    try:
+        port = sender.pick_port(args.port)
+        dev = Device(port, log, args.model)
+        print(f"Port: {port}", flush=True)
+        if args.cmd == "probe":
+            cmd_probe(dev, args.preset)
+            return 0
+        if args.cmd == "preset":
+            presets = args.names
+            what = "preset"
+            default = "AM4-presets-" + "-".join(preset_name(i) for i in presets[:4])
+        else:
+            what = args.cmd
+            presets = list(range(BANKS * SLOTS)) if args.cmd in ("presets", "all") else []
+            default = f"AM4-{args.cmd}"
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+        out = args.output or f"{default}-{stamp}.syx"
+        if os.path.exists(out):
+            raise BackupError(f"{out} already exists; choose another name with -o")
+        size, dt = run_backup(dev, what, presets, out, args.partial)
+        rep = verifier.verify(out, args.model, None)
+        print(f"\nBackup written: {out} ({size:,} bytes, {sender.fmt_duration(dt)})")
+        print(f"  messages: {rep.info.get('messages')}  functions: "
+              + ", ".join(f"{k} x{v}" for k, v in rep.info.get("functions", {}).items()))
+        print("  framing and checksums: " + ("OK" if rep.ok else "PROBLEMS: " + "; ".join(rep.errors[:3])))
+        return 0 if rep.ok else 1
+    except (BackupError, sender.UploadError) as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        return 2 if isinstance(e, sender.UploadError) else 1
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    finally:
+        if dev:
+            dev.close()
+        log.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

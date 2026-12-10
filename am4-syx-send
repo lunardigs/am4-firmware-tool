@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""am4-syx-send: send an AM4 firmware or cab-pack .syx file over ALSA raw MIDI.
+
+EXPERIMENTAL. The protocol was worked out by decompiling AM4-Edit 1.01.00
+(Fractal-Bot) and has NOT yet been checked against a capture of a real update.
+Use --dry-run first. A failed firmware update can leave the unit needing recovery.
+
+How it sends (copied from AM4-Edit's SysExMultiMsgTimer):
+  * the file is checked with am4-syx-verify first; any problem stops here
+  * messages are sent one at a time, exactly as stored in the file
+  * after each message it waits for the AM4's reply
+        F0 00 01 74 <model> 64 <function it got> <status> <cksum> F7
+    status 0 = OK; anything else stops the upload with that error
+  * reply timeout: 3 s per message, 120 s for the END message (flash write)
+  * no retries, like AM4-Edit
+
+No packages beyond Python 3 are needed; it talks to /dev/snd/midiC*D* directly.
+Exit status: 0 = done, 1 = verification or upload failed, 2 = usage or port error,
+             130 = interrupted.
+"""
+
+import argparse
+import glob
+import importlib.machinery
+import importlib.util
+import os
+import re
+import select
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+_loader = importlib.machinery.SourceFileLoader("am4_syx_verify", os.path.join(HERE, "am4-syx-verify"))
+_spec = importlib.util.spec_from_loader("am4_syx_verify", _loader)
+verifier = importlib.util.module_from_spec(_spec)
+_loader.exec_module(verifier)
+
+ACK_FN = 0x64
+DEFAULT_TIMEOUT_MS = 3000
+END_TIMEOUT_MS = 120000
+EDITOR_TICK_MS = 50
+
+# status byte of the 0x64 reply (strings from AM4-Edit, function at 0x1403afdb0)
+DEVICE_ERRORS = {
+    0x00: "Success", 0x01: "Bad checksum", 0x02: "Wrong SysEx ID", 0x03: "Wrong Model Number",
+    0x04: "Bad Argument", 0x05: "Message not recognized", 0x06: "Invalid effect id",
+    0x07: "Invalid parameter id", 0x08: "Effect not in use", 0x09: "No Modifiers left",
+    0x0A: "Wrong count", 0x0B: "Effect not routable", 0x0C: "Bad grid position",
+    0x0D: "DSP Overload", 0x0E: "Function failed", 0x0F: "Invalid patch number",
+    0x10: "Illegal message", 0x11: "Bad message length", 0x12: "Image size incorrect",
+    0x13: "Bad image checksum", 0x14: "Not ready for firmware update", 0x15: "Buffer overrun",
+    0x16: "Invalid cab number", 0x17: "Invalid modifier id", 0x18: "Invalid bank number",
+    0x19: "Firmware already current", 0x1A: "Command not supported", 0x1B: "Null data",
+    0x1C: "Flash write failed", 0x1D: "IR Capture busy",
+    0x1E: "This firmware is not compatible with your unit. It was not installed.",
+}
+
+
+class UploadError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- ALSA ports
+
+def list_ports():
+    """Return [(device path, card name)] for every ALSA raw MIDI device."""
+    names = {}
+    try:
+        with open("/proc/asound/cards") as fh:
+            for line in fh:
+                m = re.match(r"\s*(\d+)\s+\[(.*?)\s*\]:\s*(.*)", line)
+                if m:
+                    names[int(m.group(1))] = f"{m.group(2)} - {m.group(3).strip()}"
+    except OSError:
+        pass
+    ports = []
+    for path in sorted(glob.glob("/dev/snd/midiC*D*")):
+        m = re.search(r"midiC(\d+)D(\d+)$", path)
+        if m:
+            ports.append((path, names.get(int(m.group(1)), "unknown card")))
+    return ports
+
+
+def pick_port(requested):
+    if requested:
+        return requested
+    am4 = [p for p in list_ports() if "AM4" in p[1].upper()]
+    if len(am4) == 1:
+        return am4[0][0]
+    if not am4:
+        raise UploadError("no AM4 MIDI port found; connect the AM4 or pass --port (see --list-ports)")
+    raise UploadError("more than one AM4 port found; choose one with --port: " +
+                      ", ".join(p for p, _ in am4))
+
+
+class RawMidi:
+    def __init__(self, path, log):
+        self.log = log
+        try:
+            self.fd = os.open(path, os.O_RDWR | os.O_NONBLOCK)
+        except OSError as e:
+            hint = " (is AM4-Edit, Wine or another program using it?)" if e.errno == 16 else ""
+            raise UploadError(f"cannot open {path}: {e.strerror}{hint}") from None
+        self.buf = bytearray()
+        self.in_sysex = False
+        self.pending = []
+        self.input_buffer = self._grow_input_buffer()
+        log.note(f"input buffer: {self.input_buffer or 'driver default (resize not supported)'}")
+
+    # The kernel's raw MIDI input buffer defaults to 4 KB. The AM4 sends ~12 KB per
+    # preset in about 2 ms, so a short delay in reading loses bytes. Ask for 256 KB.
+    # struct snd_rawmidi_params { int stream; size_t buffer_size; size_t avail_min;
+    #                             unsigned int flags; unsigned int mode; u8 reserved[12]; }
+    _SNDRV_RAWMIDI_IOCTL_PARAMS = 0xC0305710      # _IOWR('W', 0x10, 48 bytes)
+    _STREAM_INPUT = 1
+    INPUT_BUFFER = 256 * 1024
+
+    def _grow_input_buffer(self):
+        import fcntl
+        import struct
+        params = struct.pack("=i4xQQII12x4x", self._STREAM_INPUT, self.INPUT_BUFFER, 1, 0, 0)
+        assert len(params) == 48
+        try:
+            fcntl.ioctl(self.fd, self._SNDRV_RAWMIDI_IOCTL_PARAMS, params)
+        except OSError:
+            return None
+        return self.INPUT_BUFFER
+
+    def close(self):
+        os.close(self.fd)
+
+    def drain_input(self):
+        while self._read(0):
+            pass
+        self.buf.clear()
+        self.in_sysex = False
+
+    def write(self, data):
+        self.log.write_msg("TX", data)
+        view = memoryview(data)
+        while view:
+            select.select([], [self.fd], [], 1.0)
+            try:
+                n = os.write(self.fd, view)
+            except BlockingIOError:
+                continue
+            view = view[n:]
+
+    def _read(self, timeout):
+        r, _, _ = select.select([self.fd], [], [], timeout)
+        if not r:
+            return False
+        try:
+            chunk = os.read(self.fd, 262144)
+        except BlockingIOError:
+            return False
+        if not chunk:
+            raise UploadError("MIDI port closed (device disconnected?)")
+        if self.in_sysex and max(chunk) < 0x80:
+            # fast path: only data bytes from the middle of a long SysEx message
+            self.buf += chunk
+            return True
+        for b in chunk:
+            if b >= 0xF8:          # real-time bytes may appear anywhere
+                continue
+            if b == 0xF0:
+                self.buf = bytearray([b])
+                self.in_sysex = True
+            elif self.in_sysex:
+                self.buf.append(b)
+                if b == 0xF7:
+                    self.in_sysex = False
+                    self.pending.append(bytes(self.buf))
+                elif b & 0x80:     # status byte interrupts a broken SysEx
+                    self.in_sysex = False
+        return True
+
+    def next_sysex(self, deadline):
+        while True:
+            if self.pending:
+                m = self.pending.pop(0)
+                self.log.write_msg("RX", m)
+                return m
+            left = deadline - time.monotonic()
+            if left <= 0:
+                return None
+            self._read(min(left, 0.5))
+
+
+class Log:
+    def __init__(self, path):
+        self.fh = open(path, "w") if path else None
+        self.t0 = time.monotonic()
+
+    def write_msg(self, tag, data):
+        if self.fh:
+            self.fh.write(f"{time.monotonic() - self.t0:10.3f} {tag} {data.hex(' ')}\n")
+
+    def note(self, text):
+        if self.fh:
+            self.fh.write(f"{time.monotonic() - self.t0:10.3f} -- {text}\n")
+            self.fh.flush()
+
+    def close(self):
+        if self.fh:
+            self.fh.close()
+
+
+# ---------------------------------------------------------------- plan
+
+def build_plan(path, model):
+    rep = verifier.verify(path, model, None)
+    if not rep.ok:
+        verifier.print_text(rep)
+        raise UploadError("file failed verification; nothing will be sent")
+    codes = next((c for c, name in verifier.BLOCK_KINDS.items() if name == rep.info.get("kind")), None)
+    if codes is None:
+        raise UploadError(f"{rep.info.get('kind')}: only firmware and cab-pack files are supported")
+    with open(path, "rb") as fh:
+        data = fh.read()
+    msgs = [m for _, m in verifier.split_messages(data, verifier.Report(path))]
+    end_fn = codes[2]
+    plan = [(m, END_TIMEOUT_MS if m[5] == end_fn else DEFAULT_TIMEOUT_MS) for m in msgs]
+    return rep, plan
+
+
+def fmt_duration(sec):
+    m, s = divmod(int(round(sec)), 60)
+    return f"{m} min {s:02d} s" if m else f"{s} s"
+
+
+def print_plan(rep, plan, port, gap_ms, show_all):
+    verifier.print_text(rep)
+    print()
+    print(f"Port: {port}")
+    print(f"Plan: {len(plan)} messages, each followed by a wait for the 0x64 reply")
+    groups = []
+    for i, (m, t) in enumerate(plan):
+        key = (m[5], len(m), t)
+        if groups and groups[-1][0] == key:
+            groups[-1][2] = i
+        else:
+            groups.append([key, i, i])
+    for (fn, ln, t), a, b in groups:
+        count = b - a + 1
+        rng = f"#{a + 1}" if count == 1 else f"#{a + 1}-#{b + 1}"
+        print(f"  {rng:>14}  fn 0x{fn:02X} x{count:<6} {ln:4d} bytes each, reply timeout {t / 1000:g} s")
+    if show_all:
+        print()
+        for i, (m, t) in enumerate(plan):
+            print(f"  #{i + 1:<6} fn 0x{m[5]:02X} {len(m):4d} B timeout {t / 1000:g} s  "
+                  f"{m[:8].hex(' ')} ... {m[-2:].hex(' ')}")
+    total_bytes = sum(len(m) for m, _ in plan)
+    wire = total_bytes * 10 / 31250          # 5-pin MIDI speed; USB is faster
+    print()
+    print(f"Data to send: {total_bytes:,} bytes")
+    print(f"Minimum time with --gap {gap_ms} ms: {fmt_duration(len(plan) * gap_ms / 1000)} "
+          f"plus the device's reply time per message")
+    print(f"For reference, at AM4-Edit's 50 ms polling tick: {fmt_duration(len(plan) * EDITOR_TICK_MS / 1000)};"
+          f" at 5-pin DIN MIDI speed: {fmt_duration(wire)}")
+    print(f"Worst case if every reply took the full timeout: "
+          f"{fmt_duration(sum(t for _, t in plan) / 1000)}")
+
+
+# ---------------------------------------------------------------- send
+
+def send(plan, port, gap_ms, log):
+    midi = RawMidi(port, log)
+    t_start = time.monotonic()
+    last_report = 0.0
+    try:
+        midi.drain_input()
+        total = len(plan)
+        for i, (msg, timeout_ms) in enumerate(plan):
+            fn = msg[5]
+            t_write = time.monotonic()
+            midi.write(msg)
+            took = time.monotonic() - t_write
+            if took > 0.5:
+                log.note(f"write of message {i + 1} blocked for {took:.3f} s (device not accepting data)")
+            deadline = time.monotonic() + timeout_ms / 1000
+            while True:
+                reply = midi.next_sysex(deadline)
+                if reply is None:
+                    raise UploadError(f"message {i + 1}/{total} (fn 0x{fn:02X}): no reply within "
+                                      f"{timeout_ms / 1000:g} s")
+                if (len(reply) >= 10 and reply[1:4] == verifier.FRACTAL_ID and reply[5] == ACK_FN
+                        and reply[6] == fn):
+                    status = reply[7]
+                    if status != 0:
+                        text = DEVICE_ERRORS.get(status, f"unknown error {status}")
+                        raise UploadError(f"message {i + 1}/{total} (fn 0x{fn:02X}): "
+                                          f"device replied 0x{status:02X} {text}")
+                    break
+                log.note("ignored unrelated message")
+            now = time.monotonic()
+            if now - last_report >= 0.5 or i + 1 == total:
+                last_report = now
+                pct = 100 * (i + 1) / total
+                el = now - t_start
+                eta = el / (i + 1) * (total - i - 1)
+                sys.stderr.write(f"\r  {i + 1}/{total} ({pct:5.1f} %)  elapsed {fmt_duration(el)}"
+                                 f"  left ~{fmt_duration(eta)}     ")
+                sys.stderr.flush()
+            if gap_ms and i + 1 < total:
+                time.sleep(gap_ms / 1000)
+        sys.stderr.write("\n")
+    finally:
+        midi.close()
+
+
+def confirm(rep, port):
+    kind = rep.info.get("kind")
+    print()
+    print(f"About to send a {kind} to {port}.")
+    print("This tool is experimental and the protocol is not yet confirmed on real hardware.")
+    print("Do not disconnect the AM4 or power it off while sending.")
+    ans = input(f"Type '{kind}' to continue: ").strip().lower()
+    return ans == kind
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description="Send an AM4 firmware or cab-pack .syx over ALSA raw MIDI (EXPERIMENTAL).")
+    ap.add_argument("file", nargs="?", help=".syx file to send")
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true",
+                      help="verify the file and show what would be sent; send nothing (default)")
+    mode.add_argument("--send", action="store_true", help="actually send the file")
+    ap.add_argument("--list-ports", action="store_true", help="list ALSA raw MIDI ports and exit")
+    ap.add_argument("--port", help="raw MIDI device, e.g. /dev/snd/midiC2D0 (default: auto-detect AM4)")
+    ap.add_argument("--gap", type=int, default=EDITOR_TICK_MS, metavar="MS",
+                    help=f"pause after each acknowledged message (default {EDITOR_TICK_MS}, like AM4-Edit)")
+    ap.add_argument("--model", type=verifier.parse_model, default=0x15, help="expected model byte")
+    ap.add_argument("--log", metavar="PATH", help="write every sent and received message to PATH")
+    ap.add_argument("--all", action="store_true", help="dry run: list every message")
+    ap.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    args = ap.parse_args()
+
+    if args.list_ports:
+        ports = list_ports()
+        if not ports:
+            print("no ALSA raw MIDI ports found")
+        for p, name in ports:
+            print(f"{p}  {name}")
+        return 0
+    if not args.file:
+        ap.error("a .syx file is required")
+    if not 0 <= args.gap <= 1000:
+        ap.error("--gap must be 0-1000 ms")
+
+    try:
+        rep, plan = build_plan(args.file, args.model)
+        if args.send:
+            port = pick_port(args.port)
+        else:
+            try:
+                port = pick_port(args.port)
+            except UploadError as e:
+                port = f"(none: {e})"
+        print_plan(rep, plan, port, args.gap, args.all)
+        if not args.send:
+            print("\nDry run: nothing was sent. Use --send to upload.")
+            return 0
+        if not args.yes and not confirm(rep, port):
+            print("Cancelled; nothing was sent.")
+            return 1
+        log = Log(args.log)
+        try:
+            print()
+            send(plan, port, args.gap, log)
+        finally:
+            log.close()
+        print("Upload finished: every message was acknowledged with status 0.")
+        return 0
+    except UploadError as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        return 2 if "cannot open" in str(e) or "port" in str(e) else 1
+    except KeyboardInterrupt:
+        print("\nInterrupted. If an upload was in progress the device may need recovery.",
+              file=sys.stderr)
+        return 130
+
+
+if __name__ == "__main__":
+    sys.exit(main())

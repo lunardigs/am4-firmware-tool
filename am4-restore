@@ -1,0 +1,348 @@
+#!/usr/bin/env python3
+"""am4-restore: send presets from an am4-backup file back to the AM4 over ALSA raw MIDI.
+
+EXPERIMENTAL. Mirrors AM4-Edit 1.01.00 (Fractal-Bot, AM4Device+0x78 = 0x14039a680):
+  * a preset is the block the AM4 sent on backup: 0x77 header, 0x78 data x4, 0x79 footer
+  * to store it in a slot, AM4-Edit rewrites the header as <bank> <slot> <0 0 0>
+    (0x14039a520 -> 0x14033f160); the data and footer are sent unchanged
+  * to load it into the edit buffer only (nothing stored), AM4-Edit sets header byte 6 to 0x7F
+    and recomputes that message's checksum
+  * one message at a time; each waits for the AM4's reply: 3 s, 10 s after the 0x79 footer;
+    a 0x64 reply with a non-zero status stops the restore
+System settings are NOT restored: AM4-Edit's own system restore expects a different file
+format than the one the AM4 returns on backup, so the right way to send them back is unknown.
+
+Default is a dry run. With --send, presets about to be overwritten are first backed up to
+AM4-before-restore-<time>.syx, and every written slot is read back and compared with the file.
+
+Exit status: 0 = done, 1 = restore failed or read-back differs, 2 = usage/file/port error,
+130 = interrupted.
+"""
+
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import os
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _load(name, filename):
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, filename))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+verifier = _load("am4_syx_verify", "am4-syx-verify")
+sender = _load("am4_syx_send", "am4-syx-send")
+backup = _load("am4_backup", "am4-backup")
+
+HDR, DATA, FTR = 0x77, 0x78, 0x79
+EDIT_BUFFER = 0x7F
+TIMEOUT = 3.0
+FOOTER_TIMEOUT = 10.0
+DEFAULT_GAP_MS = sender.EDITOR_TICK_MS
+
+
+class RestoreError(Exception):
+    pass
+
+
+def name(idx):
+    return backup.preset_name(idx)
+
+
+def ranges(idxs):
+    idxs, out, i = sorted(idxs), [], 0
+    while i < len(idxs):
+        j = i
+        while j + 1 < len(idxs) and idxs[j + 1] == idxs[j] + 1:
+            j += 1
+        out.append(name(idxs[i]) if i == j else f"{name(idxs[i])}-{name(idxs[j])}")
+        i = j + 1
+    return ", ".join(out)
+
+
+def rechecksum(msg):
+    m = bytearray(msg)
+    x = 0
+    for b in m[:-2]:
+        x ^= b
+    m[-2] = x & 0x7F
+    return bytes(m)
+
+
+def words_of(block):
+    out = []
+    for d in block[1:-1]:
+        p = d[6:-2]
+        body = p[2:]
+        out += [verifier.septets_le(body[i:i + 3]) for i in range(0, len(body), 3)]
+    return out
+
+
+# ---------------------------------------------------------------- file
+
+def load_presets(path, model):
+    """Return (report, {slot_index: block}) for a verified backup file."""
+    rep = verifier.verify(path, model, None)
+    if not rep.ok:
+        verifier.print_text(rep)
+        raise RestoreError("file failed verification; nothing will be sent")
+    with open(path, "rb") as fh:
+        data = fh.read()
+    msgs = [m for _, m in verifier.split_messages(data, verifier.Report(path))]
+    presets, cur, has_system = {}, None, False
+    for m in msgs:
+        fn = m[5]
+        if fn == 0x51:
+            has_system = True
+        if fn == HDR:
+            cur = [m]
+        elif cur is not None and fn in (DATA, FTR):
+            cur.append(m)
+            if fn == FTR:
+                hp = cur[0][6:-2]
+                if len(hp) != 5:
+                    raise RestoreError(f"unexpected preset header length {len(hp)} (expected 5)")
+                bank, slot = hp[0], hp[1]
+                if bank >= backup.BANKS or slot >= backup.SLOTS:
+                    raise RestoreError(f"preset header names bank {bank} slot {slot}, outside A1-Z4")
+                idx = bank * backup.SLOTS + slot
+                if len(cur) != backup.PRESET_REPLIES:
+                    raise RestoreError(f"preset {name(idx)} has {len(cur)} messages, expected "
+                                       f"{backup.PRESET_REPLIES}")
+                if idx in presets:
+                    raise RestoreError(f"file contains preset {name(idx)} twice")
+                presets[idx] = cur
+                cur = None
+    if not presets:
+        raise RestoreError("no presets in this file")
+    return rep, presets, has_system
+
+
+def for_slot(block, idx, model):
+    hdr = backup.build(HDR, bytes([idx // backup.SLOTS, idx % backup.SLOTS, 0, 0, 0]), model)
+    return [hdr] + block[1:]
+
+
+def for_edit_buffer(block):
+    hdr = bytearray(block[0])
+    hdr[6] = EDIT_BUFFER
+    return [rechecksum(hdr)] + block[1:]
+
+
+# ---------------------------------------------------------------- device
+
+def send_block(dev, msgs, gap_ms, what):
+    midi, log = dev.midi, dev.log
+    midi.drain_input()
+    for n, m in enumerate(msgs, 1):
+        fn = m[5]
+        timeout = FOOTER_TIMEOUT if fn == FTR else TIMEOUT
+        midi.write(m)
+        deadline = time.monotonic() + timeout
+        while True:
+            r = midi.next_sysex(deadline)
+            if r is None:
+                raise RestoreError(f"{what}: no reply to message {n}/{len(msgs)} (fn 0x{fn:02X}) "
+                                   f"within {timeout:g} s")
+            if len(r) < 8 or r[1:4] != verifier.FRACTAL_ID or r[4] != dev.model:
+                log.note("ignored message from another device/model")
+                continue
+            if r[5] == sender.ACK_FN and len(r) >= 10:
+                if r[6] != fn:
+                    log.note(f"ignored ack for fn 0x{r[6]:02X}")
+                    continue
+                if r[7] != 0:
+                    text = sender.DEVICE_ERRORS.get(r[7], f"unknown error {r[7]}")
+                    raise RestoreError(f"{what}: AM4 rejected message {n}/{len(msgs)} "
+                                       f"(fn 0x{fn:02X}): 0x{r[7]:02X} {text}")
+                break
+            # AM4-Edit accepts any reply here; do the same but keep a record
+            log.note(f"reply to fn 0x{fn:02X} was fn 0x{r[5]:02X}, not an ack; accepted")
+            break
+        if gap_ms:
+            time.sleep(gap_ms / 1000)
+
+
+def read_preset(dev, idx):
+    return dev.request_retry(backup.preset_request(idx, dev.model), backup.PRESET_REPLIES,
+                             f"preset {name(idx)}")
+
+
+# ---------------------------------------------------------------- main
+
+def parse_args():
+    ap = argparse.ArgumentParser(
+        description="Restore AM4 presets from an am4-backup .syx file (EXPERIMENTAL). Dry run by default.")
+    ap.add_argument("file", help="backup .syx made by am4-backup")
+    what = ap.add_mutually_exclusive_group()
+    what.add_argument("--edit-buffer", nargs="?", const="first", metavar="PRESET",
+                      help="load one preset from the file into the edit buffer only; nothing stored "
+                           "(default: the first preset in the file)")
+    what.add_argument("--presets", nargs="+", type=backup.parse_preset, metavar="PRESET",
+                      help="store these presets from the file, e.g. A1 C2")
+    what.add_argument("--all-presets", action="store_true", help="store every preset in the file")
+    ap.add_argument("--to", type=backup.parse_preset, metavar="SLOT",
+                    help="with a single --presets entry: store it in this slot instead of its own")
+    ap.add_argument("--send", action="store_true", help="actually send (default: dry run)")
+    ap.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    ap.add_argument("--no-safety-backup", action="store_true",
+                    help="do not back up the slots about to be overwritten")
+    ap.add_argument("--no-verify", action="store_true", help="do not read written slots back")
+    ap.add_argument("--gap", type=int, default=DEFAULT_GAP_MS, metavar="MS",
+                    help=f"pause after each acknowledged message (default {DEFAULT_GAP_MS})")
+    ap.add_argument("--port", help="raw MIDI device (default: auto-detect AM4)")
+    ap.add_argument("--log", metavar="PATH", help="record all MIDI traffic to PATH")
+    ap.add_argument("--model", type=verifier.parse_model, default=backup.MODEL)
+    args = ap.parse_args()
+    if args.to is not None and not (args.presets and len(args.presets) == 1):
+        ap.error("--to needs exactly one preset in --presets")
+    return args
+
+
+def make_plan(args, presets):
+    """Return a list of (label, source_idx, target_idx or None for edit buffer)."""
+    if args.edit_buffer:
+        src = min(presets) if args.edit_buffer == "first" else backup.parse_preset(args.edit_buffer)
+        if src not in presets:
+            raise RestoreError(f"preset {name(src)} is not in the file")
+        return [(f"{name(src)} -> edit buffer", src, None)]
+    if args.all_presets:
+        chosen = sorted(presets)
+    elif args.presets:
+        chosen = args.presets
+    else:
+        return []
+    missing = [name(i) for i in chosen if i not in presets]
+    if missing:
+        raise RestoreError("not in the file: " + " ".join(missing))
+    if args.to is not None:
+        return [(f"{name(chosen[0])} -> {name(args.to)}", chosen[0], args.to)]
+    return [(f"{name(i)} -> {name(i)}", i, i) for i in chosen]
+
+
+def main():
+    args = parse_args()
+    log = sender.Log(args.log)
+    dev = None
+    state = {"written": [], "current": None, "safety": None}
+
+    def where_we_stopped():
+        w = state["written"]
+        if w:
+            print(f"Already written ({len(w)}): {ranges(w)}", file=sys.stderr)
+        if state["current"] is not None:
+            print(f"Partly sent, may be incomplete: {name(state['current'])}", file=sys.stderr)
+        if not w and state["current"] is None:
+            print("No presets were changed.", file=sys.stderr)
+        elif state["safety"]:
+            print(f"The previous contents of these slots are in {state['safety']}; restore them with:\n"
+                  f"  am4-restore {state['safety']} --all-presets --send", file=sys.stderr)
+        else:
+            print("Run the same command again to finish.", file=sys.stderr)
+
+    try:
+        rep, presets, has_system = load_presets(args.file, args.model)
+        plan = make_plan(args, presets)
+        print(f"{args.file}: {len(presets)} preset(s): {ranges(presets)}")
+        if has_system:
+            print("  The file also holds system settings; those are not restored by this tool.")
+        if not plan:
+            print("\nChoose what to restore: --edit-buffer, --presets A1 ..., or --all-presets.")
+            return 0
+        targets = [t for _, _, t in plan if t is not None]
+        print(f"\nPlan ({len(plan)} preset(s), {len(plan) * backup.PRESET_REPLIES} messages):")
+        for label, _, _ in plan[:12]:
+            print(f"  {label}")
+        if len(plan) > 12:
+            print(f"  ... {len(plan) - 12} more")
+        if targets:
+            print(f"This OVERWRITES {len(targets)} stored preset(s) on the AM4.")
+            if not args.no_safety_backup:
+                print("They will be backed up first to AM4-before-restore-<time>.syx in this folder.")
+        else:
+            print("Edit buffer only: the stored presets are not changed. Save on the AM4 to keep it.")
+        if not args.send:
+            print("\nDry run: nothing sent. Add --send to restore.")
+            return 0
+
+        port = sender.pick_port(args.port)
+        if not args.yes:
+            word = "overwrite" if targets else "load"
+            print(f"\nPort: {port}")
+            if input(f"Type '{word}' to continue: ").strip().lower() != word:
+                print("Cancelled; nothing sent.")
+                return 0
+        dev = backup.Device(port, log, args.model)
+        print(f"Port: {port}", flush=True)
+
+        if targets and not args.no_safety_backup:
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            safety = f"AM4-before-restore-{stamp}.syx"
+            sys.stderr.write(f"Safety backup of {len(targets)} slot(s) ...")
+            data = b"".join(b"".join(read_preset(dev, t)) for t in sorted(set(targets)))
+            backup.write_atomic(safety, data)
+            state["safety"] = safety
+            sys.stderr.write(f" saved to {safety}\n")
+
+        t0 = time.monotonic()
+        for n, (label, src, tgt) in enumerate(plan, 1):
+            block = for_edit_buffer(presets[src]) if tgt is None else for_slot(presets[src], tgt, dev.model)
+            state["current"] = tgt
+            send_block(dev, block, args.gap, label)
+            state["current"] = None
+            if tgt is not None:
+                state["written"].append(tgt)
+            backup.progress(n, len(plan), name(src), t0)
+        sys.stderr.write("\n")
+
+        bad = []
+        if targets and not args.no_verify:
+            sys.stderr.write("Reading back written slots ...")
+            for label, src, tgt in plan:
+                try:
+                    back = read_preset(dev, tgt)
+                except backup.BackupError as e:
+                    raise RestoreError(f"all presets were sent, but reading {name(tgt)} back failed: {e}")
+                if words_of(back) != words_of(presets[src]):
+                    bad.append(label)
+            sys.stderr.write(" done\n")
+        print(f"\nSent {len(plan)} preset(s) in {sender.fmt_duration(time.monotonic() - t0)}; "
+              "every message was acknowledged.")
+        if bad:
+            print("READ-BACK DIFFERS for: " + ", ".join(bad))
+            print("The AM4 accepted the data but the stored preset is not identical to the file.")
+            return 1
+        if targets and not args.no_verify:
+            print(f"Read-back: all {len(targets)} slot(s) match the file.")
+        return 0
+    except (RestoreError, backup.BackupError) as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        if dev:
+            where_we_stopped()
+        return 1 if dev else 2
+    except sender.UploadError as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        if dev:
+            where_we_stopped()
+        return 2
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        if dev:
+            where_we_stopped()
+        return 130
+    finally:
+        if dev:
+            dev.close()
+        log.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
