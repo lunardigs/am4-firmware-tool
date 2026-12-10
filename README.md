@@ -1,4 +1,4 @@
-# Firmware Upload and Presets+System Settings Backup+Restore Tool for the Fractal AM4 Amp Modeler
+# Firmware and Preset Backup/Upload Tool for the Fractal AM4 Amp Modeler
 
 ![Description](am4-firmware-tool_screenshot-1a.jpg)
 
@@ -69,6 +69,5 @@ Without `--send`, `am4-restore` and `am4-syx-send` only show what they would do.
 
 ## Files
 
-- `am4-protocol-notes.md`: technical notes on the AM4's SysEx protocol.
 - `logs/`: troubleshooting logs, created only when logging is turned on.
 - Launcher: `~/.local/share/applications/local.am4tools.gui.desktop`. If you move this folder, update its `Exec=` line.
