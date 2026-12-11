@@ -1,0 +1,564 @@
+#!/usr/bin/env python3
+"""am4-nam: list, back up, install and restore NAM models on the AM4 over ALSA raw MIDI.
+
+EXPERIMENTAL. Worked out by decompiling AM4-Edit 1.01.00 (see am4-protocol-notes.md,
+"User Cabs and NAM"). Reading is proven on hardware; writing mirrors AM4-Edit exactly.
+
+  NAM slot read:   fn 0x1C, payload 00 <slot lo> <slot hi>  -> 0x54 hdr, 64x 0x55, 0x56 ftr
+  NAM slot write:  0x54 <dest> <slot lo> <slot hi> 00 00 01, 128x 0x55 (128 words each),
+                   0x56 XOR footer; each message waits for the AM4's 0x64 ack (footer 10 s).
+                   dest 0x00 = stored slot, 0x7F = scratchpad (audition, nothing stored)
+  A slot holds 16384 32-bit words (64 KB). Words travel as 5 septets, little-endian.
+
+Only "NAM A2" files are accepted, as in AM4-Edit: architecture "SlimmableContainer" with a
+small (1871 weights) and a large (12146 weights) WaveNet submodel, and metadata loudness+gain.
+
+Everything that writes is a dry run unless --send is given. Before a slot is overwritten it is
+backed up to AM4-NAM-before-<time>.syx, and afterwards it is read back and compared.
+
+Exit status: 0 = done, 1 = failed or read-back differs, 2 = usage/file/port error, 130 = interrupted.
+"""
+
+import argparse
+import datetime
+import importlib.machinery
+import importlib.util
+import json
+import os
+import struct
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _load(name, filename):
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, filename))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+verifier = _load("am4_syx_verify", "am4-syx-verify")
+sender = _load("am4_syx_send", "am4-syx-send")
+backup = _load("am4_backup", "am4-backup")
+restore = _load("am4_restore", "am4-restore")
+
+FN_READ, HDR, DATA, FTR = 0x1C, 0x54, 0x55, 0x56
+SLOTS = 128
+WORDS = 16384
+READ_REPLIES = 66            # 1 header + 64 data + 1 footer
+WRITE_CHUNK = 128            # AM4-Edit sends 128 words per data message
+SCRATCHPAD = 0x7F
+NAME_FLAG = 0x60000000       # AM4-Edit ORs this into word 7 (end of the name field)
+LITE, FULL = 1871, 12146     # weights AM4-Edit copies from the small / large submodel
+STRINGS = ("name", "modeled_by", "gear_make", "gear_model", "gear_type", "tone_type", "trainer")
+LEVELS = ("loudness", "gain", "input_level_dbu", "output_level_dbu")
+KNOBS = ("drive1", "drive2", "bass", "mid", "treble", "depth", "presence", "master", "bright", "sens")
+
+
+class NamError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- encoding
+
+def septets(v, n):
+    return bytes((v >> (7 * k)) & 0x7F for k in range(n))
+
+
+def word_septets(w):
+    return bytes([w & 0x7F, (w >> 7) & 0x7F, (w >> 14) & 0x7F, (w >> 21) & 0x7F, (w >> 28) & 0x0F])
+
+
+def f32(x):
+    return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+
+def ascii31(text):
+    """AM4-Edit FUN_1402d0220: at most 31 characters, anything outside 1..127 becomes '?'."""
+    return "".join(c if 1 <= ord(c) <= 127 else "?" for c in str(text)[:31])
+
+
+def pack_string(text):
+    b = ascii31(text).encode("ascii")[:31].ljust(32, b"\0")
+    return list(struct.unpack("<8I", b))
+
+
+def unpack_string(words):
+    b = struct.pack("<8I", *[w & 0xFFFFFFFF for w in words])[:31]
+    return b.split(b"\0")[0].decode("ascii", "replace")
+
+
+def slot_label(s):
+    return f"NAM {s + 1}"
+
+
+def slot_ranges(slots):
+    s, out, i = sorted(slots), [], 0
+    while i < len(s):
+        j = i
+        while j + 1 < len(s) and s[j + 1] == s[j] + 1:
+            j += 1
+        out.append(str(s[i] + 1) if i == j else f"{s[i] + 1}-{s[j] + 1}")
+        i = j + 1
+    return ", ".join(out)
+
+
+def parse_slots(text):
+    out = set()
+    for part in text.replace(" ", "").split(","):
+        if not part:
+            continue
+        a, _, b = part.partition("-")
+        try:
+            lo, hi = int(a), int(b or a)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"bad slot list {text!r}; use e.g. 1,3,5-8")
+        if not (1 <= lo <= hi <= SLOTS):
+            raise argparse.ArgumentTypeError(f"slots must be 1-{SLOTS}")
+        out.update(range(lo - 1, hi))
+    return sorted(out)
+
+
+def parse_slot(text):
+    s = parse_slots(text)
+    if len(s) != 1:
+        raise argparse.ArgumentTypeError("give one slot number")
+    return s[0]
+
+
+# ---------------------------------------------------------------- .nam -> image
+
+def nam_to_image(path):
+    """Return (words[16384], info dict, warnings) exactly as AM4-Edit's FUN_1402d0410 + FUN_1402cd780."""
+    try:
+        with open(path, "rb") as fh:
+            d = json.loads(fh.read().decode("utf-8"))
+    except (OSError, ValueError) as e:
+        raise NamError(f"{path}: cannot read as a .nam file ({e})")
+    if not isinstance(d, dict) or d.get("architecture") != "SlimmableContainer":
+        arch = d.get("architecture") if isinstance(d, dict) else None
+        raise NamError(f"{os.path.basename(path)} is not a NAM A2 model (architecture {arch!r}); "
+                       "only NAM A2 files are accepted")
+    subs = (d.get("config") or {}).get("submodels") or []
+    try:
+        vals = [float(s["max_value"]) for s in subs]
+    except (KeyError, TypeError, ValueError):
+        raise NamError("submodels without max_value")
+    if not subs:
+        raise NamError("the file has no submodels")
+    lite = subs[vals.index(min(vals))]["model"]
+    full = subs[vals.index(max(vals))]["model"]
+    lw, fw = lite.get("weights") or [], full.get("weights") or []
+    if len(lw) < LITE or len(fw) < FULL:
+        raise NamError(f"submodel weights are {len(lw)} and {len(fw)}; the AM4 needs at least "
+                       f"{LITE} and {FULL} (not a valid NAM A2 model)")
+    md = d.get("metadata") or {}
+    if md.get("loudness") is None or md.get("gain") is None:
+        raise NamError("metadata.loudness and metadata.gain are required (AM4-Edit refuses the file)")
+    warnings = []
+    for k, n in (("small", len(lw) - LITE), ("large", len(fw) - FULL)):
+        if n > 0:
+            warnings.append(f"{k} submodel has {n} extra weights; AM4-Edit ignores them too")
+
+    strings = {k: md.get(k) or "" for k in STRINGS}
+    if not strings["name"]:
+        strings["name"] = os.path.splitext(os.path.basename(path))[0]
+    w = []
+    for i, k in enumerate(STRINGS):
+        w += pack_string(strings[k])
+        if i == 0:
+            w[7] |= NAME_FLAG
+    h = str(md.get("weights_hash") or "")
+    hexpart = h.split(":", 1)[1] if ":" in h else h
+    try:
+        hb = bytes.fromhex(hexpart) if len(hexpart) == 64 else None
+    except ValueError:
+        hb = None
+    if hb is None:
+        hb = bytes(32)
+        warnings.append("no usable metadata.weights_hash; stored as zeros (AM4-Edit would compute one)")
+    w += list(struct.unpack("<8I", hb))
+    w += [f32(md[k]) if md.get(k) is not None else 0 for k in LEVELS]
+    w += [f32(x) for x in lw[:LITE]]
+    w += [f32(x) for x in fw[:FULL]]
+    w += [f32(md[k]) if isinstance(md.get(k), (int, float)) else 0 for k in KNOBS]
+    assert len(w) == 56 + 8 + 4 + LITE + FULL + 10
+    w += [0] * (WORDS - len(w))
+    info = {k: strings[k] for k in STRINGS}
+    info.update({k: md.get(k) for k in LEVELS})
+    info["sample_rate"] = d.get("sample_rate")
+    return w, info, warnings
+
+
+def describe_image(words):
+    if all(x == 0xFFFFFFFF for x in words):
+        return None, "empty"
+    if (words[7] >> 24) != (NAME_FLAG >> 24):
+        return None, "not a NAM model (unrecognised data)"
+    name = unpack_string(words[0:8])
+    extra = [unpack_string(words[8 * i:8 * i + 8]) for i in (1, 2)]
+    extra = " / ".join(x for x in extra if x)
+    return name, extra
+
+
+# ---------------------------------------------------------------- messages
+
+def build_block(words, slot, dest=0, model=backup.MODEL):
+    if dest == SCRATCHPAD:
+        slot = 0
+    msgs = [backup.build(HDR, bytes([dest & 0x7F]) + septets(slot, 2) + bytes([0, 0, 1]), model)]
+    for i in range(0, WORDS, WRITE_CHUNK):
+        chunk = words[i:i + WRITE_CHUNK]
+        body = septets(len(chunk), 2) + b"".join(word_septets(x) for x in chunk)
+        msgs.append(backup.build(DATA, body, model))
+    x = 0
+    for v in words:
+        x ^= v
+    msgs.append(backup.build(FTR, word_septets(x), model))
+    return msgs
+
+
+def block_words(block):
+    out = []
+    for m in block[1:-1]:
+        body = m[8:-2]
+        out += [verifier.septets_le(body[i:i + 5]) & 0xFFFFFFFF for i in range(0, len(body), 5)]
+    return out
+
+
+def block_slot(block):
+    """Slot number, or -1 for a scratchpad (audition) block, which belongs to no slot."""
+    p = block[0][6:-2]
+    if p[0] == SCRATCHPAD:
+        return -1
+    return verifier.septets_le(p[1:3])
+
+
+def load_syx_blocks(path, model):
+    """Return {slot: block} for every NAM block in a .syx file (backup or AM4-Edit export)."""
+    rep = verifier.verify(path, model, None)
+    if not rep.ok:
+        raise NamError(f"{path}: file check failed: " + "; ".join(rep.errors[:3]))
+    with open(path, "rb") as fh:
+        msgs = [m for _, m in verifier.split_messages(fh.read(), rep)]
+    blocks, cur = {}, None
+    for m in msgs:
+        fn = m[5]
+        if fn == HDR:
+            cur = [m]
+        elif fn in (DATA, FTR) and cur is not None:
+            cur.append(m)
+            if fn == FTR:
+                blocks[block_slot(cur)] = cur
+                cur = None
+    if not blocks:
+        raise NamError(f"{path}: no NAM models in this file")
+    return blocks
+
+
+def load_source(path, model):
+    """A .nam file or a .syx holding NAM blocks -> list of (source slot or None, words, label)."""
+    if path.lower().endswith(".nam"):
+        words, info, warnings = nam_to_image(path)
+        for w in warnings:
+            print(f"  note: {w}")
+        return [(None, words, info["name"])]
+    blocks = load_syx_blocks(path, model)
+    out = []
+    for s, b in sorted(blocks.items()):
+        words = block_words(b)
+        if len(words) != WORDS:
+            raise NamError(f"{path}: NAM block for slot {s + 1} has {len(words)} words, expected {WORDS}")
+        name, extra = describe_image(words)
+        out.append((None if s < 0 else s, words, name or extra))
+    return out
+
+
+# ---------------------------------------------------------------- device
+
+def read_slot(dev, s):
+    return dev.request_retry(backup.build(FN_READ, bytes([0]) + septets(s, 2), dev.model),
+                             READ_REPLIES, slot_label(s))
+
+
+def read_slots(dev, slots, what="Reading"):
+    out, t0 = {}, time.monotonic()
+    for n, s in enumerate(slots, 1):
+        out[s] = read_slot(dev, s)
+        backup.progress(n, len(slots), str(s + 1), t0)
+    sys.stderr.write("\n")
+    return out
+
+
+def open_device(args, confirm_word=None, plan_text=None):
+    port = sender.pick_port(args.port)
+    if confirm_word and not args.yes:
+        print(f"\nPort: {port}")
+        try:
+            answer = input(f"Type '{confirm_word}' to continue: ")
+        except EOFError:
+            print("\nNo keyboard input here, so nothing was sent. Add --yes to confirm on the command line.")
+            return None
+        if answer.strip().lower() != confirm_word:
+            print("Cancelled; nothing sent.")
+            return None
+    dev = backup.Device(port, args._log, args.model)
+    print(f"Port: {port}", flush=True)
+    return dev
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_list(args):
+    dev = open_device(args)
+    try:
+        slots = args.slots or list(range(SLOTS))
+        blocks = read_slots(dev, slots)
+    finally:
+        dev.close()
+    used = 0
+    for s in slots:
+        name, extra = describe_image(block_words(blocks[s]))
+        if name is None and extra == "empty" and not args.all:
+            continue
+        used += name is not None
+        print(f"  {s + 1:3d}  {name if name is not None else '(' + extra + ')'}"
+              + (f"   [{extra}]" if name and extra else ""))
+    print(f"\n{used} NAM model(s) in {len(slots)} slot(s) read.")
+    return 0
+
+
+def cmd_backup(args):
+    slots = args.slots or list(range(SLOTS))
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+    out = args.output or f"AM4-NAM-{stamp}.syx"
+    if os.path.exists(out):
+        raise NamError(f"{out} already exists; choose another name with -o")
+    dev = open_device(args)
+    try:
+        t0 = time.monotonic()
+        blocks = read_slots(dev, slots)
+    finally:
+        dev.close()
+    if args.skip_empty:
+        blocks = {s: b for s, b in blocks.items() if describe_image(block_words(b))[1] != "empty"}
+    if not blocks:
+        print("Nothing to save: every slot read is empty.")
+        return 0
+    backup.write_atomic(out, b"".join(b"".join(blocks[s]) for s in sorted(blocks)))
+    rep = verifier.verify(out, args.model, None)
+    print(f"\nBackup written: {out} ({len(blocks)} slot(s), {os.path.getsize(out):,} bytes, "
+          f"{sender.fmt_duration(time.monotonic() - t0)})")
+    print("  framing and checksums: " + ("OK" if rep.ok else "PROBLEMS: " + "; ".join(rep.errors[:3])))
+    return 0 if rep.ok else 1
+
+
+def cmd_info(args):
+    for s, words, label in load_source(args.file, args.model):
+        name, extra = describe_image(words)
+        where = f"slot {s + 1}" if s is not None else "model"
+        print(f"{where}: {name if name is not None else '(' + extra + ')'}")
+        if name is not None:
+            for i, k in enumerate(STRINGS[1:], 1):
+                v = unpack_string(words[8 * i:8 * i + 8])
+                if v:
+                    print(f"    {k:<11} {v}")
+            lv = [struct.unpack('<f', struct.pack('<I', words[64 + i]))[0] for i in range(4)]
+            print("    " + "  ".join(f"{k}={v:.3g}" for k, v in zip(LEVELS, lv)))
+    return 0
+
+
+def cmd_convert(args):
+    words, info, warnings = nam_to_image(args.file)
+    for w in warnings:
+        print(f"note: {w}")
+    dest = SCRATCHPAD if args.slot is None else 0
+    block = build_block(words, args.slot or 0, dest, args.model)
+    out = args.output or os.path.splitext(os.path.basename(args.file))[0] + ".syx"
+    if os.path.exists(out):
+        raise NamError(f"{out} already exists; choose another name with -o")
+    backup.write_atomic(out, b"".join(block))
+    rep = verifier.verify(out, args.model, None)
+    print(f"{out}: '{info['name']}' -> {'scratchpad' if args.slot is None else slot_label(args.slot)}, "
+          f"{len(block)} messages, {os.path.getsize(out):,} bytes; check "
+          + ("OK" if rep.ok else "FAILED: " + "; ".join(rep.errors[:3])))
+    return 0 if rep.ok else 1
+
+
+def write_plan(args, plan, scratch=False):
+    """plan: list of (target slot, words, label). Sends with safety backup + read-back."""
+    total = len(plan) * (2 + WORDS // WRITE_CHUNK)
+    print(f"\nPlan ({len(plan)} model(s), {total} messages):")
+    for tgt, _, label in plan[:12]:
+        print(f"  {label!s:<34} -> {'scratchpad (audition only)' if scratch else slot_label(tgt)}")
+    if len(plan) > 12:
+        print(f"  ... {len(plan) - 12} more")
+    targets = [] if scratch else [t for t, _, _ in plan]
+    if targets:
+        print(f"This OVERWRITES NAM slot(s) {slot_ranges(targets)} on the AM4.")
+        if not args.no_safety_backup:
+            print("They are backed up first to AM4-NAM-before-<time>.syx in this folder.")
+    else:
+        print("Scratchpad only: nothing is stored. To hear it, pick the NAM scratchpad (TEMP) in a NAM block.")
+    if not args.send:
+        print("\nDry run: nothing sent. Add --send to do it.")
+        return 0
+    dev = open_device(args, "overwrite" if targets else "send")
+    if dev is None:
+        return 0
+    state = {"written": [], "current": None, "safety": None}
+    try:
+        if targets and not args.no_safety_backup:
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            safety = f"AM4-NAM-before-{stamp}.syx"
+            sys.stderr.write(f"Safety backup of {len(targets)} slot(s):\n")
+            old = read_slots(dev, sorted(set(targets)))
+            backup.write_atomic(safety, b"".join(b"".join(old[s]) for s in sorted(old)))
+            state["safety"] = safety
+            sys.stderr.write(f"  saved to {safety}\n")
+        t0 = time.monotonic()
+        sys.stderr.write(f"Sending {total} messages:\n")
+        sent = [0]
+
+        def on_ack(n, count, label=""):
+            sent[0] += 1
+            backup.progress(sent[0], total, "", t0)
+            if n == count - 1:      # only the footer is left: the AM4 now stores the data (up to 10 s)
+                sys.stderr.write(f"\n  waiting for the AM4 to store {label} ...\n")
+                sys.stderr.flush()
+
+        for n, (tgt, words, label) in enumerate(plan, 1):
+            block = build_block(words, tgt or 0, SCRATCHPAD if scratch else 0, dev.model)
+            state["current"] = tgt
+            restore.send_block(dev, block, args.gap, str(label), footer_fn=FTR,
+                               on_ack=lambda i, c, lab=str(label): on_ack(i, c, lab))
+            state["current"] = None
+            if not scratch:
+                state["written"].append(tgt)
+        sys.stderr.write("\n")
+        bad = []
+        if targets and not args.no_verify:
+            sys.stderr.write("Reading back written slots:\n")
+            back = read_slots(dev, targets)
+            bad = [slot_label(t) for t, words, _ in plan if block_words(back[t]) != words]
+        print(f"\nSent {len(plan)} model(s) in {sender.fmt_duration(time.monotonic() - t0)}; "
+              "every message was acknowledged.")
+        if bad:
+            print("READ-BACK DIFFERS for: " + ", ".join(bad))
+            return 1
+        if targets and not args.no_verify:
+            print(f"Read-back: all {len(targets)} slot(s) match.")
+        return 0
+    except (restore.RestoreError, backup.BackupError) as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        if state["written"]:
+            print(f"Already written: {slot_ranges(state['written'])}", file=sys.stderr)
+        if state["current"] is not None:
+            print(f"Partly sent, may be incomplete: {slot_label(state['current'])}", file=sys.stderr)
+        if state["safety"]:
+            print(f"Previous contents are in {state['safety']}; put them back with:\n"
+                  f"  am4-nam restore {state['safety']} --send", file=sys.stderr)
+        return 1
+    finally:
+        dev.close()
+
+
+def cmd_install(args):
+    src = load_source(args.file, args.model)
+    if len(src) != 1:
+        raise NamError(f"{args.file} holds {len(src)} models; use 'restore' for bank files")
+    _, words, label = src[0]
+    if describe_image(words)[0] is None:
+        raise NamError(f"{args.file} does not hold a NAM model")
+    return write_plan(args, [(args.slot, words, label)])
+
+
+def cmd_audition(args):
+    src = load_source(args.file, args.model)
+    if len(src) != 1:
+        raise NamError(f"{args.file} holds {len(src)} models; choose one with 'install'")
+    _, words, label = src[0]
+    if describe_image(words)[0] is None:
+        raise NamError(f"{args.file} does not hold a NAM model")
+    return write_plan(args, [(None, words, label)], scratch=True)
+
+
+def cmd_restore(args):
+    src = load_source(args.file, args.model)
+    if src[0][0] is None:
+        raise NamError("restore needs a .syx backup of stored slots; this file is a .nam or a "
+                       "scratchpad (audition) file, so use 'install --slot N' or 'audition'")
+    have = {s for s, _, _ in src}
+    print(f"{args.file}: {len(src)} slot(s): {slot_ranges(have)}")
+    want = args.slots or sorted(have)
+    missing = [s for s in want if s not in have]
+    if missing:
+        raise NamError(f"not in the file: slot(s) {slot_ranges(missing)}")
+    if args.to is not None:
+        if len(want) != 1:
+            raise NamError("--to needs exactly one slot (use --slots N)")
+        plan = [(args.to, w, lab) for s, w, lab in src if s == want[0]]
+    else:
+        plan = [(s, w, lab) for s, w, lab in src if s in want]
+    return write_plan(args, plan)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="NAM models on the AM4 (EXPERIMENTAL). "
+                                 "Commands that write are dry runs unless --send is given.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list", help="show the NAM models stored on the AM4 (read-only)")
+    p.add_argument("--slots", type=parse_slots, help="slots to read, e.g. 1-10 (default all 128)")
+    p.add_argument("--all", action="store_true", help="also show empty slots")
+    p = sub.add_parser("backup", help="save NAM slots to a .syx file (read-only)")
+    p.add_argument("--slots", type=parse_slots, help="slots to save (default all 128)")
+    p.add_argument("--skip-empty", action="store_true", help="leave empty slots out of the file")
+    p.add_argument("-o", "--output", help="output .syx (default AM4-NAM-<date>.syx here)")
+    p = sub.add_parser("info", help="show what a .nam or NAM .syx file holds (offline)")
+    p.add_argument("file")
+    p = sub.add_parser("convert", help="turn a .nam into an AM4 .syx file (offline)")
+    p.add_argument("file")
+    p.add_argument("--slot", type=parse_slot, help="target slot written into the file "
+                   "(default: scratchpad)")
+    p.add_argument("-o", "--output")
+    for name, helptext in (("install", "store a .nam (or single-model .syx) in a NAM slot"),
+                           ("audition", "send a .nam to the scratchpad to try it; nothing is stored"),
+                           ("restore", "write NAM slots back from a backup .syx")):
+        p = sub.add_parser(name, help=helptext)
+        p.add_argument("file")
+        if name == "install":
+            p.add_argument("--slot", type=parse_slot, required=True, help="slot 1-128")
+        if name == "restore":
+            p.add_argument("--slots", type=parse_slots, help="only these slots from the file")
+            p.add_argument("--to", type=parse_slot, help="write the one chosen slot to this slot instead")
+        p.add_argument("--send", action="store_true", help="really send (default: dry run)")
+        p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+        p.add_argument("--no-safety-backup", action="store_true")
+        p.add_argument("--no-verify", action="store_true", help="skip the read-back")
+        p.add_argument("--gap", type=float, default=restore.DEFAULT_GAP_MS, metavar="MS",
+                       help=f"pause after each acknowledged message (default {restore.DEFAULT_GAP_MS} ms)")
+    for p in sub.choices.values():
+        p.add_argument("--port", help="raw MIDI device (default: auto-detect AM4)")
+        p.add_argument("--log", metavar="PATH", help="record all MIDI traffic to PATH")
+        p.add_argument("--model", type=verifier.parse_model, default=backup.MODEL,
+                       help="model byte (default 0x15)")
+    args = ap.parse_args()
+    args._log = sender.Log(args.log)
+    try:
+        return {"list": cmd_list, "backup": cmd_backup, "info": cmd_info, "convert": cmd_convert,
+                "install": cmd_install, "audition": cmd_audition, "restore": cmd_restore}[args.cmd](args)
+    except (NamError, backup.BackupError, sender.UploadError) as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        return 2 if isinstance(e, (NamError, sender.UploadError)) else 1
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    finally:
+        args._log.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

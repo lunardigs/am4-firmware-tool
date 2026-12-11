@@ -1,0 +1,703 @@
+#!/usr/bin/env python3
+"""am4-cab: list, back up, install (.wav) and restore User Cab IRs on the AM4 over ALSA raw MIDI.
+
+EXPERIMENTAL. Worked out by decompiling AM4-Edit 1.01.00 (see am4-protocol-notes.md,
+"User Cabs and NAM") and checked against a slot AM4-Edit itself wrote.
+
+  User Cab read:   fn 0x19, payload <slot lo> <slot hi>  -> 0x7A hdr, 8x 0x7B, 0x7C ftr
+  User Cab write:  0x7A <slot lo> <slot hi> <2048 as 2 septets>, 8x 0x7B (256 words each),
+                   0x7C XOR footer; each message waits for the AM4's 0x64 ack (footer 10 s).
+  A slot holds 2048 32-bit words: 8 words of name (31 chars + flag byte 0xA0), then 2040
+  float32 IR samples, XTEA-encrypted in 8-byte blocks (fixed key, +1 per block).
+
+WAV -> slot, as AM4-Edit does it (FUN_1402bb310 and helpers):
+  first channel, 48 kHz (other rates are resampled here; AM4-Edit's resampler is not copied),
+  16384 samples, scaled to unit energy over the first 8192, made minimum phase (cepstral;
+  --phase trim / none for AM4-Edit's other choices), cut at 8192 with a 64-sample fade, then
+  stored as 1024 samples at full rate + 1016 samples of the low-passed tail decimated by 8.
+
+Everything that writes is a dry run unless --send is given. Before a slot is overwritten it is
+backed up to AM4-CAB-before-<time>.syx, and afterwards it is read back and compared.
+
+Exit status: 0 = done, 1 = failed or read-back differs, 2 = usage/file/port error, 130 = interrupted.
+"""
+
+import argparse
+import cmath
+import datetime
+import importlib.machinery
+import importlib.util
+import math
+import os
+import struct
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+
+
+def _load(name, filename):
+    loader = importlib.machinery.SourceFileLoader(name, os.path.join(HERE, filename))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+verifier = _load("am4_syx_verify", "am4-syx-verify")
+sender = _load("am4_syx_send", "am4-syx-send")
+backup = _load("am4_backup", "am4-backup")
+restore = _load("am4_restore", "am4-restore")
+
+FN_READ, HDR, DATA, FTR = 0x19, 0x7A, 0x7B, 0x7C
+SLOTS = 256
+WORDS = 2048
+READ_REPLIES = 10            # 1 header + 8 data + 1 footer
+WRITE_CHUNK = 256
+NAME_FLAG = 0xA0             # byte 31 of the name field for a user cab IR
+RATE = 48000
+FFT_N = 16384
+KEEP = 8192                  # samples kept before the fade-out
+HEAD = 1024                  # samples stored at full rate
+TAIL = 1016                  # decimated-by-8 samples after the head
+XTEA_KEY = (0xE42EC692, 0x8FBD8C31, 0xE330B40D, 0x4BC8B243)
+M32 = 0xFFFFFFFF
+
+
+class CabError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- small helpers
+
+def septets(v, n):
+    return bytes((v >> (7 * k)) & 0x7F for k in range(n))
+
+
+def word_septets(w):
+    return bytes([w & 0x7F, (w >> 7) & 0x7F, (w >> 14) & 0x7F, (w >> 21) & 0x7F, (w >> 28) & 0x0F])
+
+
+def slot_label(s):
+    return f"Cab {s + 1}"
+
+
+def slot_ranges(slots):
+    s, out, i = sorted(slots), [], 0
+    while i < len(s):
+        j = i
+        while j + 1 < len(s) and s[j + 1] == s[j] + 1:
+            j += 1
+        out.append(str(s[i] + 1) if i == j else f"{s[i] + 1}-{s[j] + 1}")
+        i = j + 1
+    return ", ".join(out)
+
+
+def parse_slots(text):
+    out = set()
+    for part in text.replace(" ", "").split(","):
+        if not part:
+            continue
+        a, _, b = part.partition("-")
+        try:
+            lo, hi = int(a), int(b or a)
+        except ValueError:
+            raise argparse.ArgumentTypeError(f"bad slot list {text!r}; use e.g. 1,3,5-8")
+        if not (1 <= lo <= hi <= SLOTS):
+            raise argparse.ArgumentTypeError(f"slots must be 1-{SLOTS}")
+        out.update(range(lo - 1, hi))
+    return sorted(out)
+
+
+def parse_slot(text):
+    s = parse_slots(text)
+    if len(s) != 1:
+        raise argparse.ArgumentTypeError("give one slot number")
+    return s[0]
+
+
+# ---------------------------------------------------------------- XTEA (AM4-Edit FUN_1402c0540 / FUN_1402bff00)
+
+def _xtea_enc(v0, v1, k):
+    s = 0
+    for _ in range(32):
+        v0 = (v0 + ((((v1 << 4) ^ (v1 >> 5)) + v1) ^ (s + k[s & 3]))) & M32
+        s = (s + 0x9E3779B9) & M32
+        v1 = (v1 + ((((v0 << 4) ^ (v0 >> 5)) + v0) ^ (s + k[(s >> 11) & 3]))) & M32
+    return v0, v1
+
+
+def _xtea_dec(v0, v1, k):
+    s = (0x9E3779B9 * 32) & M32
+    for _ in range(32):
+        v1 = (v1 - ((((v0 << 4) ^ (v0 >> 5)) + v0) ^ (s + k[(s >> 11) & 3]))) & M32
+        s = (s - 0x9E3779B9) & M32
+        v0 = (v0 - ((((v1 << 4) ^ (v1 >> 5)) + v1) ^ (s + k[s & 3]))) & M32
+    return v0, v1
+
+
+def crypt(words, decrypt=False):
+    """Words 8..2047 in 1020 blocks of two; block b uses the key with b added to each part."""
+    out = list(words[:8])
+    f = _xtea_dec if decrypt else _xtea_enc
+    for b in range((len(words) - 8) // 2):
+        k = [(x + b) & M32 for x in XTEA_KEY]
+        out += f(words[8 + 2 * b], words[9 + 2 * b], k)
+    return out
+
+
+# ---------------------------------------------------------------- DSP (pure Python, no numpy needed)
+
+def fft(a, inverse=False):
+    n = len(a)
+    a = list(a)
+    j = 0
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j |= bit
+        if i < j:
+            a[i], a[j] = a[j], a[i]
+    size = 2
+    while size <= n:
+        step = cmath.exp((2j if inverse else -2j) * math.pi / size)
+        half = size >> 1
+        tw = [step ** k for k in range(half)]
+        for start in range(0, n, size):
+            for k in range(half):
+                u = a[start + k]
+                v = a[start + k + half] * tw[k]
+                a[start + k] = u + v
+                a[start + k + half] = u - v
+        size <<= 1
+    if inverse:
+        a = [x / n for x in a]
+    return a
+
+
+def _i0(x):
+    s = t = 1.0
+    i = 1
+    while t > 1e-17 * s:
+        t *= (x / (2 * i)) ** 2
+        s += t
+        i += 1
+    return s
+
+
+def _sinc(x):
+    return 1.0 if x == 0 else math.sin(math.pi * x) / (math.pi * x)
+
+
+def tail_kernel():
+    """AM4-Edit's 1025-tap tail filter: Kaiser(13)-windowed sinc, cutoff 7/60 of fs/2, unity DC gain."""
+    fc = struct.unpack("<f", struct.pack("<f", 7 / 60))[0]
+    h = [fc * _sinc(fc * (n - 512)) * _i0(13.0 * math.sqrt(max(0.0, 1 - ((n - 512) / 512) ** 2)))
+         for n in range(1025)]
+    s = sum(h)
+    return [v / s for v in h]
+
+
+def resample(x, src, dst):
+    """Kaiser-windowed sinc resampler (only used for non-48 kHz files)."""
+    ratio = dst / src
+    fc = min(1.0, ratio) * 0.95
+    half = 32
+    beta = 9.0
+    n_out = int(len(x) * ratio)
+    i0b = _i0(beta)
+    out = []
+    for m in range(n_out):
+        t = m / ratio
+        c = int(math.floor(t))
+        acc = 0.0
+        for k in range(c - half + 1, c + half + 1):
+            if 0 <= k < len(x):
+                d = t - k
+                if abs(d) < half:
+                    w = _i0(beta * math.sqrt(1 - (d / half) ** 2)) / i0b
+                    acc += x[k] * fc * _sinc(fc * d) * w
+        out.append(acc)
+    return out
+
+
+def read_wav(path):
+    try:
+        with open(path, "rb") as fh:
+            f = fh.read()
+    except OSError as e:
+        raise CabError(f"{path}: {e}")
+    if f[:4] != b"RIFF" or f[8:12] != b"WAVE":
+        raise CabError(f"{path} is not a WAV file")
+    i, fmt, data = 12, None, None
+    while i + 8 <= len(f):
+        cid = f[i:i + 4]
+        sz = struct.unpack("<I", f[i + 4:i + 8])[0]
+        body = f[i + 8:i + 8 + sz]
+        if cid == b"fmt ":
+            fmt = body
+        elif cid == b"data":
+            data = body
+        i += 8 + sz + (sz & 1)
+    if fmt is None or data is None:
+        raise CabError(f"{path}: no fmt or data chunk")
+    tag, ch, sr, _, align, bits = struct.unpack("<HHIIHH", fmt[:16])
+    if tag == 0xFFFE and len(fmt) >= 26:
+        tag = struct.unpack("<H", fmt[24:26])[0]
+    if tag not in (1, 3) or ch < 1 or align < ch:
+        raise CabError(f"{path}: unsupported WAV encoding (format {tag}, {bits} bit)")
+    bw = align // ch
+    n = len(data) // align
+    x = []
+    for k in range(n):
+        b = data[k * align:k * align + bw]          # first channel only
+        if tag == 3:
+            x.append(struct.unpack("<f" if bw == 4 else "<d", b)[0])
+        elif bw == 1:
+            x.append((b[0] - 128) / 128.0)
+        else:
+            x.append(int.from_bytes(b, "little", signed=True) / float(1 << (8 * bw - 1)))
+    if not x:
+        raise CabError(f"{path}: no samples")
+    return x, sr, ch, bits
+
+
+def peak_index(x):
+    return max(range(len(x)), key=lambda i: abs(x[i]))
+
+
+def make_min_phase(x):
+    """FUN_1402bdf60: skip to 2 samples before the first sample above -60 dB, then cepstral min phase."""
+    pk = peak_index(x)
+    thr = abs(x[pk]) * 0.001
+    s = next((i for i in range(pk) if abs(x[i]) > thr), pk)
+    s = min(max(s - 2, 0), 1023)
+    spec = fft([complex(v) for v in (x[s:] + [0.0] * s)[:FFT_N]])
+    cep = fft([complex(math.log(max(abs(z), 1e-300))) for z in spec], inverse=True)
+    half = FFT_N // 2
+    cep = [cep[0]] + [2 * v for v in cep[1:half]] + [cep[half]] + [0j] * (half - 1)
+    return [v.real for v in fft([cmath.exp(z) for z in fft(cep)], inverse=True)]
+
+
+def trim_lead(x):
+    """FUN_1402be600: start at the pre-peak sample closest to (but below) 1% of the peak."""
+    pk = peak_index(x)
+    thr = abs(x[pk]) * 0.01
+    best, bi = None, 0
+    for i in range(pk):
+        if abs(x[i]) <= thr:
+            d = thr - abs(x[i])
+            if best is None or d < best:
+                best, bi = d, i
+    return (x[bi:] + [0.0] * bi)[:FFT_N] if bi > 0 else x
+
+
+def wav_to_samples(path, phase="min"):
+    """Return (2040 float samples, info dict, notes)."""
+    x, sr, ch, bits = read_wav(path)
+    notes = []
+    if ch > 1:
+        notes.append(f"{ch} channels: using the first (left) channel")
+    if sr != RATE:
+        notes.append(f"{sr} Hz resampled to {RATE} Hz (own resampler; AM4-Edit's may differ slightly)")
+        x = resample(x[:int(FFT_N * sr / RATE) + 64], sr, RATE)
+    length = len(x)
+    if length > KEEP:
+        notes.append(f"{length} samples ({length / RATE * 1000:.0f} ms); the AM4 keeps the first "
+                     f"{KEEP} ({KEEP / RATE * 1000:.0f} ms)")
+    x = (x + [0.0] * FFT_N)[:FFT_N]
+    e = math.sqrt(sum(v * v for v in x[:KEEP]))
+    if e == 0:
+        raise CabError(f"{path}: the IR is silent")
+    x = [v / e for v in x]
+    if phase == "min":
+        x = make_min_phase(x)
+    elif phase == "trim":
+        x = trim_lead(x)
+    # FUN_1402bddf0: keep 8192 samples, fade the last 64
+    fade = [0.5 * math.cos(i * math.pi / 64) + 0.5 for i in range(64)]
+    x = x[:KEEP - 64] + [x[KEEP - 64 + i] * fade[i] for i in range(64)]
+    # FUN_1402bed10: head at full rate; the rest (head fade-out remainder + tail) low-passed, decimated by 8
+    head = x[:HEAD]
+    res = [0.0] * (HEAD - 64) + [x[HEAD - 64 + i] * (1 - fade[i]) for i in range(64)] + x[HEAD:]
+    res += [0.0] * 1100
+    k = tail_kernel()
+    tail = []
+    for j in range(TAIL):
+        n = 64 + 8 * j + 512
+        acc = 0.0
+        for t in range(max(0, n - 1024), min(n + 1, len(res))):
+            v = res[t]
+            if v:
+                acc += v * k[n - t]
+        tail.append(acc)
+    info = {"rate": sr, "channels": ch, "bits": bits, "length": length}
+    return head + tail, info, notes
+
+
+def name_words(name):
+    b = "".join(c if 32 <= ord(c) <= 126 else "?" for c in name)[:31].encode("ascii")
+    b = b.ljust(31, b" ") + bytes([NAME_FLAG])
+    return list(struct.unpack("<8I", b))
+
+
+def wav_to_image(path, name=None, phase="min"):
+    samples, info, notes = wav_to_samples(path, phase)
+    name = name or os.path.splitext(os.path.basename(path))[0]
+    plain = name_words(name) + list(struct.unpack(f"<{len(samples)}I", struct.pack(f"<{len(samples)}f", *samples)))
+    info["name"] = name[:31]
+    return crypt(plain), info, notes
+
+
+def describe_image(words):
+    if all(x == M32 for x in words):
+        return None, "empty"
+    flag = (words[7] >> 24) & 0xFF
+    if flag not in (0x80, 0xA0, 0xB0):
+        return None, "unrecognised data"
+    raw = struct.pack("<8I", *words[:8])[:31]
+    return raw.decode("ascii", "replace").rstrip(" \0"), ""
+
+
+def image_samples(words):
+    plain = crypt(words, decrypt=True)
+    return list(struct.unpack(f"<{WORDS - 8}f", struct.pack(f"<{WORDS - 8}I", *plain[8:])))
+
+
+# ---------------------------------------------------------------- messages
+
+def build_block(words, slot, model=backup.MODEL):
+    msgs = [backup.build(HDR, septets(slot, 2) + septets(WORDS, 2), model)]
+    for i in range(0, WORDS, WRITE_CHUNK):
+        chunk = words[i:i + WRITE_CHUNK]
+        msgs.append(backup.build(DATA, septets(len(chunk), 2) + b"".join(word_septets(x) for x in chunk), model))
+    x = 0
+    for v in words:
+        x ^= v
+    msgs.append(backup.build(FTR, word_septets(x), model))
+    return msgs
+
+
+def block_words(block):
+    out = []
+    for m in block[1:-1]:
+        body = m[8:-2]
+        out += [verifier.septets_le(body[i:i + 5]) & M32 for i in range(0, len(body), 5)]
+    return out
+
+
+def block_slot(block):
+    return verifier.septets_le(block[0][6:8])
+
+
+def load_syx_blocks(path, model):
+    rep = verifier.verify(path, model, None)
+    if not rep.ok:
+        raise CabError(f"{path}: file check failed: " + "; ".join(rep.errors[:3]))
+    with open(path, "rb") as fh:
+        msgs = [m for _, m in verifier.split_messages(fh.read(), rep)]
+    blocks, cur = {}, None
+    for m in msgs:
+        fn = m[5]
+        if fn == HDR:
+            cur = [m]
+        elif fn in (DATA, FTR) and cur is not None:
+            cur.append(m)
+            if fn == FTR:
+                blocks[block_slot(cur)] = cur
+                cur = None
+    if not blocks:
+        raise CabError(f"{path}: no user cabs in this file")
+    return blocks
+
+
+def load_source(path, model, name=None, phase="min"):
+    """A .wav or a .syx holding cab blocks -> list of (source slot or None, words, label)."""
+    if path.lower().endswith(".wav"):
+        sys.stderr.write("Converting (pure Python, a few seconds)...\n")
+        words, info, notes = wav_to_image(path, name, phase)
+        for n in notes:
+            print(f"  note: {n}")
+        return [(None, words, info["name"])]
+    out = []
+    for s, b in sorted(load_syx_blocks(path, model).items()):
+        words = block_words(b)
+        if len(words) != WORDS:
+            raise CabError(f"{path}: cab block for slot {s + 1} has {len(words)} words, expected {WORDS}")
+        n, extra = describe_image(words)
+        out.append((s, words, n if n is not None else extra))
+    return out
+
+
+# ---------------------------------------------------------------- device
+
+def read_slots(dev, slots):
+    out, t0 = {}, time.monotonic()
+    for n, s in enumerate(slots, 1):
+        out[s] = dev.request_retry(backup.build(FN_READ, septets(s, 2), dev.model), READ_REPLIES, slot_label(s))
+        backup.progress(n, len(slots), str(s + 1), t0)
+    sys.stderr.write("\n")
+    return out
+
+
+def open_device(args, confirm_word=None):
+    port = sender.pick_port(args.port)
+    if confirm_word and not args.yes:
+        print(f"\nPort: {port}")
+        try:
+            answer = input(f"Type '{confirm_word}' to continue: ")
+        except EOFError:
+            print("\nNo keyboard input here, so nothing was sent. Add --yes to confirm on the command line.")
+            return None
+        if answer.strip().lower() != confirm_word:
+            print("Cancelled; nothing sent.")
+            return None
+    dev = backup.Device(port, args._log, args.model)
+    print(f"Port: {port}", flush=True)
+    return dev
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_list(args):
+    dev = open_device(args)
+    try:
+        slots = args.slots or list(range(SLOTS))
+        blocks = read_slots(dev, slots)
+    finally:
+        dev.close()
+    used = 0
+    for s in slots:
+        name, extra = describe_image(block_words(blocks[s]))
+        if name is None and extra == "empty" and not args.all:
+            continue
+        used += name is not None
+        print(f"  {s + 1:3d}  {name if name is not None else '(' + extra + ')'}")
+    print(f"\n{used} user cab(s) in {len(slots)} slot(s) read.")
+    return 0
+
+
+def cmd_backup(args):
+    slots = args.slots or list(range(SLOTS))
+    out = args.output or f"AM4-CAB-{datetime.datetime.now().strftime('%Y%m%d-%H%M')}.syx"
+    if os.path.exists(out):
+        raise CabError(f"{out} already exists; choose another name with -o")
+    dev = open_device(args)
+    try:
+        t0 = time.monotonic()
+        blocks = read_slots(dev, slots)
+    finally:
+        dev.close()
+    if args.skip_empty:
+        blocks = {s: b for s, b in blocks.items() if describe_image(block_words(b))[1] != "empty"}
+    if not blocks:
+        print("Nothing to save: every slot read is empty.")
+        return 0
+    backup.write_atomic(out, b"".join(b"".join(blocks[s]) for s in sorted(blocks)))
+    rep = verifier.verify(out, args.model, None)
+    print(f"\nBackup written: {out} ({len(blocks)} slot(s), {os.path.getsize(out):,} bytes, "
+          f"{sender.fmt_duration(time.monotonic() - t0)})")
+    print("  framing and checksums: " + ("OK" if rep.ok else "PROBLEMS: " + "; ".join(rep.errors[:3])))
+    return 0 if rep.ok else 1
+
+
+def cmd_info(args):
+    if args.file.lower().endswith(".wav"):
+        x, sr, ch, bits = read_wav(args.file)
+        print(f"{args.file}: {sr} Hz, {ch} channel(s), {bits} bit, {len(x)} samples "
+              f"({len(x) / sr * 1000:.0f} ms)")
+        print(f"  would be stored as '{(args.name or os.path.splitext(os.path.basename(args.file))[0])[:31]}'")
+        return 0
+    for s, words, label in load_source(args.file, args.model):
+        name, extra = describe_image(words)
+        line = f"slot {s + 1}: " + (name if name is not None else f"({extra})")
+        if name is not None and (words[7] >> 24) == NAME_FLAG:
+            smp = image_samples(words)
+            pk = max(abs(v) for v in smp)
+            line += f"   peak {pk:.3f} at sample {max(range(len(smp)), key=lambda i: abs(smp[i]))}"
+        print(line)
+    return 0
+
+
+def cmd_convert(args):
+    words, info, notes = wav_to_image(args.file, args.name, args.phase)
+    for n in notes:
+        print(f"note: {n}")
+    block = build_block(words, args.slot, args.model)
+    out = args.output or os.path.splitext(os.path.basename(args.file))[0] + ".syx"
+    if os.path.exists(out):
+        raise CabError(f"{out} already exists; choose another name with -o")
+    backup.write_atomic(out, b"".join(block))
+    rep = verifier.verify(out, args.model, None)
+    print(f"{out}: '{info['name']}' -> {slot_label(args.slot)}, {len(block)} messages, "
+          f"{os.path.getsize(out):,} bytes; check " + ("OK" if rep.ok else "FAILED: " + "; ".join(rep.errors[:3])))
+    return 0 if rep.ok else 1
+
+
+def write_plan(args, plan):
+    total = len(plan) * (2 + WORDS // WRITE_CHUNK)
+    print(f"\nPlan ({len(plan)} cab(s), {total} messages):")
+    for tgt, _, label in plan[:12]:
+        print(f"  {label!s:<34} -> {slot_label(tgt)}")
+    if len(plan) > 12:
+        print(f"  ... {len(plan) - 12} more")
+    targets = [t for t, _, _ in plan]
+    print(f"This OVERWRITES User Cab slot(s) {slot_ranges(targets)} on the AM4.")
+    if not args.no_safety_backup:
+        print("They are backed up first to AM4-CAB-before-<time>.syx in this folder.")
+    if not args.send:
+        print("\nDry run: nothing sent. Add --send to do it.")
+        return 0
+    dev = open_device(args, "overwrite")
+    if dev is None:
+        return 0
+    state = {"written": [], "current": None, "safety": None}
+    try:
+        if not args.no_safety_backup:
+            stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+            safety = f"AM4-CAB-before-{stamp}.syx"
+            sys.stderr.write(f"Safety backup of {len(targets)} slot(s):\n")
+            old = read_slots(dev, sorted(set(targets)))
+            backup.write_atomic(safety, b"".join(b"".join(old[s]) for s in sorted(old)))
+            state["safety"] = safety
+            sys.stderr.write(f"  saved to {safety}\n")
+        t0 = time.monotonic()
+        sys.stderr.write(f"Sending {total} messages:\n")
+        sent = [0]
+
+        def on_ack(n, count, label=""):
+            sent[0] += 1
+            backup.progress(sent[0], total, "", t0)
+            if n == count - 1:      # only the footer is left: the AM4 now stores the data (up to 10 s)
+                sys.stderr.write(f"\n  waiting for the AM4 to store {label} ...\n")
+                sys.stderr.flush()
+
+        for n, (tgt, words, label) in enumerate(plan, 1):
+            state["current"] = tgt
+            restore.send_block(dev, build_block(words, tgt, dev.model), args.gap, str(label), footer_fn=FTR,
+                               on_ack=lambda i, c, lab=str(label): on_ack(i, c, lab))
+            state["current"] = None
+            state["written"].append(tgt)
+        sys.stderr.write("\n")
+        bad = []
+        if not args.no_verify:
+            sys.stderr.write("Reading back written slots:\n")
+            back = read_slots(dev, targets)
+            bad = [slot_label(t) for t, words, _ in plan if block_words(back[t]) != words]
+        print(f"\nSent {len(plan)} cab(s) in {sender.fmt_duration(time.monotonic() - t0)}; "
+              "every message was acknowledged.")
+        if bad:
+            print("READ-BACK DIFFERS for: " + ", ".join(bad))
+            return 1
+        if not args.no_verify:
+            print(f"Read-back: all {len(targets)} slot(s) match.")
+        return 0
+    except (restore.RestoreError, backup.BackupError) as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        if state["written"]:
+            print(f"Already written: {slot_ranges(state['written'])}", file=sys.stderr)
+        if state["current"] is not None:
+            print(f"Partly sent, may be incomplete: {slot_label(state['current'])}", file=sys.stderr)
+        if state["safety"]:
+            print(f"Previous contents are in {state['safety']}; put them back with:\n"
+                  f"  am4-cab restore {state['safety']} --send", file=sys.stderr)
+        return 1
+    finally:
+        dev.close()
+
+
+def cmd_install(args):
+    src = load_source(args.file, args.model, args.name, args.phase)
+    if len(src) != 1:
+        raise CabError(f"{args.file} holds {len(src)} cabs; use 'restore' for bank files")
+    _, words, label = src[0]
+    if describe_image(words)[0] is None:
+        raise CabError(f"{args.file} does not hold a user cab")
+    return write_plan(args, [(args.slot, words, label)])
+
+
+def cmd_restore(args):
+    src = load_source(args.file, args.model)
+    if src[0][0] is None:
+        raise CabError("restore needs a .syx backup; use 'install' for a .wav file")
+    have = {s for s, _, _ in src}
+    print(f"{args.file}: {len(src)} slot(s): {slot_ranges(have)}")
+    want = args.slots or sorted(have)
+    missing = [s for s in want if s not in have]
+    if missing:
+        raise CabError(f"not in the file: slot(s) {slot_ranges(missing)}")
+    if args.to is not None:
+        if len(want) != 1:
+            raise CabError("--to needs exactly one slot (use --slots N)")
+        plan = [(args.to, w, lab) for s, w, lab in src if s == want[0]]
+    else:
+        plan = [(s, w, lab) for s, w, lab in src if s in want]
+    return write_plan(args, plan)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="User Cab IRs on the AM4 (EXPERIMENTAL). "
+                                 "Commands that write are dry runs unless --send is given.")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list", help="show the user cabs stored on the AM4 (read-only)")
+    p.add_argument("--slots", type=parse_slots, help=f"slots to read, e.g. 1-10 (default all {SLOTS})")
+    p.add_argument("--all", action="store_true", help="also show empty slots")
+    p = sub.add_parser("backup", help="save user cab slots to a .syx file (read-only)")
+    p.add_argument("--slots", type=parse_slots, help=f"slots to save (default all {SLOTS})")
+    p.add_argument("--skip-empty", action="store_true", help="leave empty slots out of the file")
+    p.add_argument("-o", "--output", help="output .syx (default AM4-CAB-<date>.syx here)")
+    p = sub.add_parser("info", help="show what a .wav or cab .syx file holds (offline)")
+    p.add_argument("file")
+    p.add_argument("--name", help="name to store (default: file name)")
+
+    def conv_opts(p):
+        p.add_argument("--name", help="name to store, up to 31 characters (default: file name)")
+        p.add_argument("--phase", choices=("min", "trim", "none"), default="min",
+                       help="min = minimum phase (default, as AM4-Edit did here); "
+                            "trim = only cut the silence before the IR; none = as recorded")
+
+    p = sub.add_parser("convert", help="turn a .wav IR into an AM4 .syx file (offline)")
+    p.add_argument("file")
+    p.add_argument("--slot", type=parse_slot, required=True, help=f"target slot 1-{SLOTS} written into the file")
+    p.add_argument("-o", "--output")
+    conv_opts(p)
+    for name, helptext in (("install", "store a .wav IR (or single-cab .syx) in a User Cab slot"),
+                           ("restore", "write User Cab slots back from a backup .syx")):
+        p = sub.add_parser(name, help=helptext)
+        p.add_argument("file")
+        if name == "install":
+            p.add_argument("--slot", type=parse_slot, required=True, help=f"slot 1-{SLOTS}")
+            conv_opts(p)
+        if name == "restore":
+            p.add_argument("--slots", type=parse_slots, help="only these slots from the file")
+            p.add_argument("--to", type=parse_slot, help="write the one chosen slot to this slot instead")
+        p.add_argument("--send", action="store_true", help="really send (default: dry run)")
+        p.add_argument("--yes", action="store_true", help="do not ask for confirmation")
+        p.add_argument("--no-safety-backup", action="store_true")
+        p.add_argument("--no-verify", action="store_true", help="skip the read-back")
+        p.add_argument("--gap", type=float, default=restore.DEFAULT_GAP_MS, metavar="MS",
+                       help=f"pause after each acknowledged message (default {restore.DEFAULT_GAP_MS} ms)")
+    for p in sub.choices.values():
+        p.add_argument("--port", help="raw MIDI device (default: auto-detect AM4)")
+        p.add_argument("--log", metavar="PATH", help="record all MIDI traffic to PATH")
+        p.add_argument("--model", type=verifier.parse_model, default=backup.MODEL,
+                       help="model byte (default 0x15)")
+    args = ap.parse_args()
+    args._log = sender.Log(args.log)
+    try:
+        return {"list": cmd_list, "backup": cmd_backup, "info": cmd_info, "convert": cmd_convert,
+                "install": cmd_install, "restore": cmd_restore}[args.cmd](args)
+    except (CabError, backup.BackupError, sender.UploadError) as e:
+        print(f"\nERROR: {e}", file=sys.stderr)
+        return 2 if isinstance(e, (CabError, sender.UploadError)) else 1
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        return 130
+    finally:
+        args._log.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

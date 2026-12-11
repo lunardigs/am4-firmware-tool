@@ -208,9 +208,19 @@ def check_block_upload(msgs, rep, codes, image_out):
 #   DATA   payload: word count as 2 septets LE, then 3 septets LE per 16-bit word
 #   FOOTER payload: XOR of all 16-bit words, 3 septets LE
 # Confirmed on a real AM4 (preset A1 and system reply, 2026-12-09).
+# User Cab and NAM slots (confirmed 2026-12-09) use 32-bit words, 5 septets LE each, and a
+# 5-septet XOR footer. Cab header: <slot lo hi> <count, 2 septets>; NAM header:
+# 00 <slot lo hi> <count, 3 septets>.
 WORD_KINDS = {
     (0x77, 0x78, 0x79): "presets",
     (0x51, 0x52, 0x53): "system",
+    (0x7A, 0x7B, 0x7C): "user cabs",
+    (0x54, 0x55, 0x56): "NAM models",
+}
+# header count septets, septets per word
+WORD_FORMAT = {
+    0x77: (3, 3), 0x51: (3, 3),
+    0x7A: (2, 5), 0x54: (3, 5),
 }
 
 
@@ -225,7 +235,10 @@ def check_word_group(group):
     hp, fp = head[6:-2], foot[6:-2]
     if len(hp) < 3 or len(fp) < 3:
         return "header or footer too short"
-    declared = septets_le(hp[-3:])
+    nc, per = WORD_FORMAT[head[5]]
+    if len(fp) < per:
+        return "footer too short"
+    declared = septets_le(hp[-nc:])
     words = []
     for d in datas:
         p = d[6:-2]
@@ -233,16 +246,18 @@ def check_word_group(group):
             return "data message without count"
         n = septets_le(p[:2])
         body = p[2:]
-        if len(body) != 3 * n:
-            return f"data message says {n} words but holds {len(body) / 3:g}"
-        words += [septets_le(body[i:i + 3]) for i in range(0, len(body), 3)]
+        if len(body) != per * n:
+            return f"data message says {n} words but holds {len(body) / per:g}"
+        mask = 0xFFFF if per == 3 else 0xFFFFFFFF   # 5-septet words may carry bits above 31
+        words += [septets_le(body[i:i + per]) & mask for i in range(0, len(body), per)]
     if len(words) != declared:
         return f"header declares {declared} words, data holds {len(words)}"
     x = 0
     for w in words:
         x ^= w
-    if x != septets_le(fp[:3]):
-        return f"word XOR is 0x{x:04X}, footer says 0x{septets_le(fp[:3]):04X}"
+    want = septets_le(fp[:per]) & (0xFFFF if per == 3 else 0xFFFFFFFF)
+    if x != want:
+        return f"word XOR is 0x{x:04X}, footer says 0x{want:04X}"
     return None
 
 

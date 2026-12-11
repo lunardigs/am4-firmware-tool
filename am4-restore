@@ -139,12 +139,12 @@ def for_edit_buffer(block):
 
 # ---------------------------------------------------------------- device
 
-def send_block(dev, msgs, gap_ms, what):
+def send_block(dev, msgs, gap_ms, what, footer_fn=FTR, on_ack=None):
     midi, log = dev.midi, dev.log
     midi.drain_input()
     for n, m in enumerate(msgs, 1):
         fn = m[5]
-        timeout = FOOTER_TIMEOUT if fn == FTR else TIMEOUT
+        timeout = FOOTER_TIMEOUT if fn == footer_fn else TIMEOUT
         midi.write(m)
         deadline = time.monotonic() + timeout
         while True:
@@ -169,6 +169,8 @@ def send_block(dev, msgs, gap_ms, what):
             break
         if gap_ms:
             time.sleep(gap_ms / 1000)
+        if on_ack:
+            on_ack(n, len(msgs))
 
 
 def read_preset(dev, idx):

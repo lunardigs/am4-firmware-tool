@@ -2,9 +2,9 @@
 """am4-gui: a simple Fractal-Bot style window for the AM4 tools in this folder (GTK 4).
 
 Two jobs from the start screen:
-  Back up      - save presets and/or system settings from the AM4
-  Send a file  - drop any .syx: firmware and cab packs are installed, backups are restored
-The window runs am4-backup, am4-restore, am4-syx-send and am4-syx-verify as separate
+  Back up      - save presets, system settings, user cab IRs or NAM models from the AM4
+  Send a file  - drop a .syx (firmware, cab pack or backup), a .wav IR or a .nam model
+The window runs am4-backup, am4-restore, am4-syx-send, am4-syx-verify, am4-cab and am4-nam as separate
 programs (exactly as on the command line) and turns their output into a progress bar.
 """
 
@@ -28,7 +28,13 @@ from gi.repository import Gdk, Gio, GLib, Gtk  # noqa: E402
 HERE = os.path.dirname(os.path.realpath(__file__))
 LOG_DIR = os.path.join(HERE, "logs")
 CONFIG = os.path.join(os.path.expanduser("~"), ".config", "am4-tools", "gui.json")
-TOOL = {n: os.path.join(HERE, n) for n in ("am4-backup", "am4-restore", "am4-syx-send", "am4-syx-verify")}
+TOOL = {n: os.path.join(HERE, n) for n in ("am4-backup", "am4-restore", "am4-syx-send", "am4-syx-verify",
+                                           "am4-cab", "am4-nam")}
+USER = {  # user cab IRs and NAM models: tool, number of slots, names
+    "ir": dict(tool="am4-cab", slots=256, thing="IR", place="User Cab", many="user cab IRs"),
+    "nam": dict(tool="am4-nam", slots=128, thing="NAM model", place="NAM slot", many="NAM models"),
+}
+SLOT_LINE = re.compile(r"^\s*(\d+)\s{2}(.*?)(\s{3}\[.*\])?\s*$")
 BANKS, SLOTS = 26, 4
 SEC_PER_UPLOAD_MSG = 0.054          # measured: firmware 7,513 msgs in 403 s, cabs 32,235 in 1,745 s
 SEC_PER_PRESET_RESTORE = 0.8        # measured: 104 presets in 84 s incl. safety backup and read-back
@@ -425,7 +431,7 @@ class Window(Gtk.ApplicationWindow):
                 ("document-save-symbolic", "Back up",
                  "Save your presets and system settings from the AM4 to a file.", "backup"),
                 ("system-software-update-symbolic", "Send a file",
-                 "Install firmware or a cab pack, or restore presets from a backup.", "send")):
+                 "Install firmware, a cab pack, an IR or a NAM model, or restore a backup.", "send")):
             btn = Gtk.Button()
             btn.add_css_class("am4-home-btn")
             inner = vbox(10)
@@ -439,8 +445,8 @@ class Window(Gtk.ApplicationWindow):
         tips = vbox(6, "am4-card")
         tips.append(label("Safe by design", "am4-heading"))
         for t in ("Every file is checked before anything is sent.",
-                  "Before presets are replaced, the current ones are saved automatically, and "
-                  "afterwards each restored preset is read back and compared.",
+                  "Before presets, IRs or NAM models are replaced, the current ones are saved "
+                  "automatically, and afterwards everything written is read back and compared.",
                   "Each message waits for the AM4 to confirm it, just like AM4-Edit."):
             tips.append(label("•  " + t, "am4-dim"))
         page.append(tips)
@@ -457,8 +463,10 @@ class Window(Gtk.ApplicationWindow):
         self.b_presets = radio("All 104 presets", self.b_all)
         self.b_system = radio("System settings only", self.b_all)
         self.b_some = radio("Choose presets…", self.b_all)
+        self.b_cabs = radio("User cab IRs  (reads all 256 slots, saves the used ones)", self.b_all)
+        self.b_nams = radio("NAM models  (reads all 128 slots, saves the used ones)", self.b_all)
         self.b_all.set_active(True)
-        for r in (self.b_all, self.b_presets, self.b_system, self.b_some):
+        for r in (self.b_all, self.b_presets, self.b_system, self.b_cabs, self.b_nams, self.b_some):
             r.connect("toggled", lambda *_: self.update_buttons())
             card.append(r)
         self.b_grid = PresetGrid(self.update_buttons)
@@ -508,6 +516,17 @@ class Window(Gtk.ApplicationWindow):
 
     def on_backup(self, *_):
         stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M")
+        for radio_, key, base in ((self.b_cabs, "ir", "AM4-CAB"), (self.b_nams, "nam", "AM4-NAM")):
+            if radio_.get_active():
+                u = USER[key]
+                out = os.path.join(self.backup_dir, f"{base}-{stamp}.syx")
+                n = 2
+                while os.path.exists(out):
+                    out = os.path.join(self.backup_dir, f"{base}-{stamp}-{n}.syx")
+                    n += 1
+                self.start(u["tool"], ["backup", "--skip-empty", "-o", out] + self.device_args("backup"),
+                           dict(kind="backup", title="Backing up", what=u["many"], output=out, unit="slots"))
+                return
         if self.b_some.get_active():
             sel = self.b_grid.selected()
             args = ["preset"] + [name(i) for i in sel]
@@ -536,18 +555,19 @@ class Window(Gtk.ApplicationWindow):
 
         self.drop = vbox(10, "am4-drop")
         self.drop.append(icon("document-open-symbolic", 48))
-        self.drop.append(label("Drop a .syx file here", "am4-heading", xalign=0.5))
-        self.drop.append(label("Firmware, cab packs and backups are recognised automatically.",
-                               "am4-dim", xalign=0.5))
+        self.drop.append(label("Drop a file here", "am4-heading", xalign=0.5))
+        self.drop.append(label("Firmware, cab packs and backups (.syx), impulse responses (.wav) and "
+                               "NAM models (.nam) are recognised automatically.",
+                               "am4-dim", xalign=0.5, justify=Gtk.Justification.CENTER))
         choose = Gtk.Button(label="Choose file…", halign=Gtk.Align.CENTER)
         choose.connect("clicked", self.choose_send_file)
         self.drop.append(choose)
-        target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
-        target.connect("drop", self.on_drop)
-        target.connect("enter", lambda *_: (self.drop.add_css_class("am4-drop-hover"), Gdk.DragAction.COPY)[1])
-        target.connect("leave", lambda *_: self.drop.remove_css_class("am4-drop-hover"))
-        self.drop.add_controller(target)
+        self.add_drop_target(self.drop)
         page.append(self.drop)
+
+        # what was sent last (stays visible while the next file is chosen)
+        self.last_sent = label("", "am4-ok", visible=False)
+        page.append(self.last_sent)
 
         # file card
         self.f_card = hbox(14, css_classes=["am4-card"], visible=False)
@@ -563,9 +583,12 @@ class Window(Gtk.ApplicationWindow):
         self.f_card.append(info)
         self.f_spinner = Gtk.Spinner()
         self.f_card.append(self.f_spinner)
+        self.f_drop_hint = label("Drop another file here to replace it.", "am4-dim")
+        info.append(self.f_drop_hint)
         other = Gtk.Button(label="Other file…", valign=Gtk.Align.CENTER)
         other.connect("clicked", self.choose_send_file)
         self.f_card.append(other)
+        self.add_drop_target(self.f_card)
         page.append(self.f_card)
 
         # restore options
@@ -591,6 +614,34 @@ class Window(Gtk.ApplicationWindow):
         self.r_box.append(self.r_to_reveal)
         page.append(self.r_box)
 
+        # IR / NAM: where to put it
+        self.u_box = vbox(10, "am4-card", visible=False)
+        self.u_store = radio("Store it in a slot")
+        self.u_try = radio("Try it — sends it to the NAM scratchpad (TEMP), nothing is stored", self.u_store)
+        self.u_store.set_active(True)
+        for r in (self.u_store, self.u_try):
+            r.connect("toggled", lambda *_: self.update_buttons())
+            self.u_box.append(r)
+        slot_row = hbox(8)
+        self.u_slot_label = label("Slot:", wrap=False)
+        self.u_slot = Gtk.DropDown.new_from_strings(["1"])
+        self.u_slot.set_hexpand(True)
+        self.u_slot.connect("notify::selected", lambda *_: self.update_buttons())
+        slot_row.append(self.u_slot_label)
+        slot_row.append(self.u_slot)
+        self.u_list_btn = Gtk.Button(label="See what's in the slots")
+        self.u_list_btn.connect("clicked", self.on_list_slots)
+        slot_row.append(self.u_list_btn)
+        self.u_spinner = Gtk.Spinner()
+        slot_row.append(self.u_spinner)
+        self.u_slot_row = slot_row
+        self.u_box.append(slot_row)
+        self.u_list_note = label("", "am4-dim")
+        self.u_box.append(self.u_list_note)
+        page.append(self.u_box)
+        self.slot_names = {}      # kind -> {slot index: name or None}
+        self.listing = False
+
         self.s_note = label("", "am4-dim", visible=False)
         page.append(self.s_note)
         self.s_hint = label("", "am4-dim", xalign=1, hexpand=True)
@@ -603,12 +654,15 @@ class Window(Gtk.ApplicationWindow):
         return page, footer
 
     def choose_send_file(self, *_):
-        dlg = Gtk.FileDialog(title="Choose a .syx file")
-        flt = Gtk.FileFilter(name="SysEx files (*.syx)")
-        flt.add_pattern("*.syx")
-        flt.add_pattern("*.SYX")
+        dlg = Gtk.FileDialog(title="Choose a file to send")
         lst = Gio.ListStore.new(Gtk.FileFilter)
-        lst.append(flt)
+        for title, exts in (("All supported files", ("syx", "wav", "nam")), ("SysEx files (*.syx)", ("syx",)),
+                            ("Impulse responses (*.wav)", ("wav",)), ("NAM models (*.nam)", ("nam",))):
+            flt = Gtk.FileFilter(name=title)
+            for e in exts:
+                flt.add_pattern(f"*.{e}")
+                flt.add_pattern(f"*.{e.upper()}")
+            lst.append(flt)
         dlg.set_filters(lst)
         start = os.path.dirname(self.send_file) if self.send_file else self.cfg.get("send_dir", HERE)
         if os.path.isdir(start):
@@ -624,8 +678,17 @@ class Window(Gtk.ApplicationWindow):
 
         dlg.open(self, None, done)
 
-    def on_drop(self, _target, value, _x, _y):
-        self.drop.remove_css_class("am4-drop-hover")
+    def add_drop_target(self, widget):
+        target = Gtk.DropTarget.new(Gdk.FileList, Gdk.DragAction.COPY)
+        target.connect("drop", self.on_drop, widget)
+        target.connect("enter", lambda *_: (widget.add_css_class("am4-drop-hover"), Gdk.DragAction.COPY)[1])
+        target.connect("leave", lambda *_: widget.remove_css_class("am4-drop-hover"))
+        widget.add_controller(target)
+
+    def on_drop(self, _target, value, _x, _y, widget=None):
+        (widget or self.drop).remove_css_class("am4-drop-hover")
+        if self.proc or self.listing:
+            return False          # busy: don't swap the file mid-job
         files = value.get_files()
         if files and files[0].get_path():
             self.load_send_file(files[0].get_path())
@@ -651,6 +714,7 @@ class Window(Gtk.ApplicationWindow):
         self.drop.set_visible(False)
         self.f_card.set_visible(True)
         self.r_box.set_visible(False)
+        self.u_box.set_visible(False)
         self.s_note.set_visible(False)
         self.f_icon.set_from_icon_name("text-x-generic-symbolic")
         self.f_title.set_text("Checking file…")
@@ -659,6 +723,12 @@ class Window(Gtk.ApplicationWindow):
         self.f_spinner.start()
         self.checking = True
         self.update_buttons()
+        ext = os.path.splitext(path)[1].lower()
+        if ext in (".wav", ".nam"):
+            key = "ir" if ext == ".wav" else "nam"
+            self.capture(USER[key]["tool"], ["info", path],
+                         lambda rc, out: self.user_checked(path, key, rc, out))
+            return
         self.capture("am4-syx-verify", ["--json", path], lambda rc, out: self.file_checked(path, rc, out))
 
     def file_checked(self, path, rc, out):
@@ -697,6 +767,9 @@ class Window(Gtk.ApplicationWindow):
                                  "Your presets are not affected.")
             self.s_note.set_visible(True)
             self.update_buttons()
+        elif "user cabs" in kind or "NAM" in kind:
+            key = "ir" if "user cabs" in kind else "nam"
+            self.capture(USER[key]["tool"], ["info", path], lambda rc2, out2: self.user_checked(path, key, rc2, out2))
         elif kind.startswith("backup"):
             self.capture("am4-restore", [path], lambda rc2, out2: self.backup_listed(path, rep, rc2, out2))
         else:
@@ -735,6 +808,134 @@ class Window(Gtk.ApplicationWindow):
             self.s_note.set_visible(True)
         self.update_buttons()
 
+    # ------------------------------------------------------------ IRs and NAM models
+
+    def file_error(self, title, text):
+        self.f_icon.set_from_icon_name("dialog-error-symbolic")
+        self.f_title.set_text(title)
+        self.f_status.set_text("✗ " + text)
+        self.f_status.add_css_class("am4-bad")
+        self.send_info = None
+        self.update_buttons()
+
+    def user_checked(self, path, key, rc, out):
+        """Output of 'am4-cab info' / 'am4-nam info' for a .wav, .nam or cab/NAM .syx."""
+        if path != self.send_file:
+            return
+        self.f_spinner.stop()
+        self.checking = False
+        u = USER[key]
+        self.f_status.remove_css_class("am4-ok")
+        self.f_status.remove_css_class("am4-bad")
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        if rc != 0:
+            err = next((ln.split("ERROR:", 1)[1].strip() for ln in lines if "ERROR:" in ln), None)
+            self.file_error("This file can't be used", err or (lines[-1] if lines else "could not read the file"))
+            return
+        self.f_icon.set_from_icon_name("audio-speakers-symbolic" if key == "ir" else "audio-x-generic-symbolic")
+        slots, names = [], {}
+        for ln in lines:
+            m = re.match(r"slot (\d+): (.*?)(\s{3}peak .*)?$", ln)
+            if m:
+                slots.append(int(m.group(1)) - 1)
+                names[int(m.group(1)) - 1] = m.group(2)
+        self.f_status.add_css_class("am4-ok")
+        if slots:
+            n = len(slots)
+            self.f_title.set_text(f"Backup: {n} {u['thing'] if n == 1 else u['many']}")
+            shown = ", ".join(f"{s + 1} {names[s]}" for s in slots[:4]) + (" …" if n > 4 else "")
+            self.f_status.set_text(f"✓ File checked — {u['place']} {shown}")
+            self.send_info = dict(kind="user-restore", key=key, slots=slots, names=names)
+            self.s_note.set_text(f"Restores {'it' if n == 1 else 'them'} to the same slot{'s' if n != 1 else ''}. "
+                                 "What is in those slots now is saved to a safety backup first.")
+            self.s_note.set_visible(True)
+            self.update_buttons()
+            return
+        if key == "ir":
+            m = re.search(r"would be stored as '(.*)'", out)
+            nm = m.group(1) if m else os.path.splitext(os.path.basename(path))[0]
+            m2 = re.search(r": (\d+) Hz, (\d+) channel\(s\), (\d+) bit, \d+ samples \((\d+) ms\)", out)
+            det = (f"{int(m2.group(1)) / 1000:g} kHz, {'mono' if m2.group(2) == '1' else m2.group(2) + ' channels'}, "
+                   f"{m2.group(3)} bit, {m2.group(4)} ms") if m2 else ""
+            self.f_title.set_text(f"Impulse response: {nm}")
+            self.f_status.set_text("✓ File checked" + (f" — {det}" if det else ""))
+            notes = ["Converted the way AM4-Edit does it (minimum phase; the AM4 keeps the first 171 ms)."]
+            if m2 and m2.group(1) != "48000":
+                notes.append("It is resampled to 48 kHz.")
+            if m2 and m2.group(2) != "1":
+                notes.append("Only the left channel is used.")
+            self.s_note.set_text(" ".join(notes))
+        else:
+            m = re.search(r"^model: (.*)$", out, re.M)
+            nm = m.group(1) if m else os.path.basename(path)
+            gear = re.search(r"^\s+gear_make\s+(.*)$", out, re.M)
+            self.f_title.set_text(f"NAM model: {nm}")
+            self.f_status.set_text("✓ File checked — NAM A2" + (f", {gear.group(1)}" if gear else ""))
+            self.s_note.set_text("Try it first if you like: the scratchpad is used by a NAM block set to TEMP.")
+        self.s_note.set_visible(True)
+        self.send_info = dict(kind="user", key=key, name=nm)
+        self.u_try.set_visible(key == "nam")
+        self.u_store.set_visible(key == "nam")
+        if key != "nam":
+            self.u_store.set_active(True)
+        self.set_slot_model(key)
+        self.u_box.set_visible(True)
+        self.update_buttons()
+
+    def set_slot_model(self, key, pick_free=False):
+        names = self.slot_names.get(key)
+        old = self.u_slot.get_selected() if getattr(self, "u_slot_key", None) == key else 0
+        self.u_slot_key = key
+        labels = []
+        for i in range(USER[key]["slots"]):
+            if names is None or i not in names:
+                labels.append(f"{i + 1}")
+            else:
+                labels.append(f"{i + 1}  —  {names[i] or 'empty'}")
+        self.u_slot.set_model(Gtk.StringList.new(labels))
+        if old == Gtk.INVALID_LIST_POSITION or old >= len(labels):
+            old = 0
+        if pick_free and names and names.get(old):
+            old = next((i for i in range(len(labels)) if i in names and not names[i]), old)
+        self.u_slot.set_selected(old)
+        if names is None:
+            self.u_list_note.set_text("Tip: \u201cSee what's in the slots\u201d reads the names from the AM4, "
+                                      "so you don't overwrite one you want to keep.")
+        else:
+            used = sum(1 for v in names.values() if v)
+            self.u_list_note.set_text(f"{used} of {len(names)} slots in use.")
+
+    def on_list_slots(self, *_):
+        info = self.send_info
+        if not info or info.get("kind") != "user" or self.listing:
+            return
+        key = info["key"]
+        self.listing = True
+        self.u_spinner.start()
+        self.u_list_note.set_text(f"Reading all {USER[key]['slots']} slots from the AM4… this can take a minute or two.")
+        self.update_buttons()
+        self.capture(USER[key]["tool"], ["list", "--all"] + self.device_args("list"),
+                     lambda rc, out: self.slots_listed(key, rc, out))
+
+    def slots_listed(self, key, rc, out):
+        self.listing = False
+        self.u_spinner.stop()
+        if rc != 0:
+            err = next((ln.split("ERROR:", 1)[1].strip() for ln in out.splitlines() if "ERROR:" in ln), "")
+            self.u_list_note.set_text("Couldn't read the slots" + (f": {err}" if err else "."))
+            self.update_buttons()
+            return
+        names = {}
+        for ln in out.splitlines():
+            m = SLOT_LINE.match(ln)
+            if m:
+                txt = m.group(2).strip()
+                names[int(m.group(1)) - 1] = None if txt == "(empty)" else txt
+        self.slot_names[key] = names
+        if self.send_info and self.send_info.get("key") == key and self.send_info.get("kind") == "user":
+            self.set_slot_model(key, pick_free=True)
+        self.update_buttons()
+
     def on_restore_mode(self, *_):
         some = self.r_some.get_active() or self.r_try.get_active()
         self.r_grid.set_single(self.r_try.get_active())
@@ -752,6 +953,9 @@ class Window(Gtk.ApplicationWindow):
         if not info:
             return
         path = self.send_file
+        if info["kind"] in ("user", "user-restore"):
+            self.send_user(info, path)
+            return
         if info["kind"] in ("firmware", "cab pack"):
             kind = info["kind"]
             est = duration(info["messages"] * SEC_PER_UPLOAD_MSG)
@@ -791,6 +995,49 @@ class Window(Gtk.ApplicationWindow):
                                         dict(kind="restore", title="Restoring presets", what=desc,
                                              count=len(targets))))
 
+    def send_user(self, info, path):
+        u = USER[info["key"]]
+        tool = u["tool"]
+        dev = ["--send", "--yes"] + self.device_args(info["key"])
+        if info["kind"] == "user-restore":
+            slots = info["slots"]
+            n = len(slots)
+            desc = f"{n} {u['thing'] if n == 1 else u['many']} into {u['place']} {', '.join(str(x + 1) for x in slots[:8])}" \
+                + (" …" if n > 8 else "")
+            self.confirm(f"Replace {n} {u['place']}{'s' if n != 1 else ''} on the AM4?",
+                         f"Restoring {desc}.\n\nWhat is in those slots now is saved to a safety backup first, "
+                         "and every slot is read back and checked.", "Restore",
+                         lambda: self.start(tool, ["restore", path] + dev,
+                                            dict(kind="user", title=f"Restoring {u['many']}", what=desc,
+                                                 unit="slots", done=f"{u['many'].capitalize()} restored")))
+            return
+        nm = info["name"]
+        if info["key"] == "nam" and self.u_try.get_active():
+            self.start(tool, ["audition", path] + dev,
+                       dict(kind="user", title="Sending to the scratchpad", what=nm, unit="messages",
+                            short=f"{nm} \u2192 NAM scratchpad (TEMP)",
+                            done="Ready to try",
+                            done_text=f"\u201c{nm}\u201d is in the NAM scratchpad. Pick TEMP in a NAM block to hear "
+                                      "it. Nothing was stored; it is gone when the AM4 is switched off."))
+            return
+        slot = self.u_slot.get_selected()
+        where = f"{u['place']} {slot + 1}"
+        old = (self.slot_names.get(info["key"]) or {}).get(slot)
+        detail = f"\u201c{nm}\u201d goes into {where}."
+        if old:
+            detail += f"\n\nIt replaces \u201c{old}\u201d, which is saved to a safety backup first."
+        elif slot not in (self.slot_names.get(info["key"]) or {}):
+            detail += "\n\nWhatever is in that slot now is saved to a safety backup first."
+        detail += " Afterwards the slot is read back and checked."
+        task = dict(kind="user", title=f"Installing {u['thing']}", what=f"{nm} \u2192 {where}", unit="slots",
+                    done=f"{u['thing']} installed",
+                    done_text=f"\u201c{nm}\u201d is stored in {where}.", key=info["key"], slot=slot, name=nm)
+        go = lambda: self.start(tool, ["install", path, "--slot", str(slot + 1)] + dev, task)  # noqa: E731
+        if old:
+            self.confirm(f"Replace {where}?", detail, "Replace", go)
+        else:
+            self.confirm(f"Install into {where}?", detail, "Install", go)
+
     # ------------------------------------------------------------ button states
 
     def update_buttons(self, *_):
@@ -815,7 +1062,26 @@ class Window(Gtk.ApplicationWindow):
             self.r_to_reveal.set_reveal_child(False)
             return
         hint = ""
-        if info["kind"] in ("firmware", "cab pack"):
+        if info["kind"] == "user":
+            u = USER[info["key"]]
+            trying = info["key"] == "nam" and self.u_try.get_active()
+            self.u_slot_row.set_sensitive(not trying)
+            self.u_list_btn.set_sensitive(self.device_ok and not self.listing and not trying)
+            if trying:
+                label_ = "Send to scratchpad"
+                self.s_start.add_css_class("suggested-action")
+            else:
+                slot = self.u_slot.get_selected()
+                used = (self.slot_names.get(info["key"]) or {}).get(slot)
+                label_ = f"{'Replace' if used else 'Install in'} {u['place']} {slot + 1}"
+                self.s_start.add_css_class("destructive-action" if used else "suggested-action")
+            if self.listing:
+                hint = "Reading the slots…"
+        elif info["kind"] == "user-restore":
+            n = len(info["slots"])
+            label_ = f"Restore {n} slot{'s' if n != 1 else ''}"
+            self.s_start.add_css_class("destructive-action")
+        elif info["kind"] in ("firmware", "cab pack"):
             label_ = "Install firmware" if info["kind"] == "firmware" else "Install cab pack"
             self.s_start.add_css_class("suggested-action")
         elif info.get("presets"):
@@ -902,27 +1168,55 @@ class Window(Gtk.ApplicationWindow):
             m = self.PROGRESS.search(seg)
             if m:
                 i, n = int(m.group(1)), int(m.group(2))
-                self.fraction = i / n
+                f = i / n
+                if self.task["kind"] == "user":
+                    # IR / NAM: safety backup 0-5 %, sending 5-90 %, read-back 90-99 %
+                    lo, hi = {"safety": (0.0, 0.05), "verify": (0.90, 0.99)}.get(self.phase, (0.05, 0.90))
+                    f = lo + (hi - lo) * f
+                # 100 % only once the tool has finished successfully (see finished())
+                self.fraction = min(f, 0.99)
                 self.p_bar.set_fraction(self.fraction)
-                self.p_eta.set_text(f"about {m.group(4)} left" if i < n else "")
-                unit = "presets" if self.task["kind"] in ("backup", "restore") else "messages"
-                if self.task["kind"] == "restore" and self.phase == "verify":
+                self.p_eta.set_text(f"about {m.group(4)} left" if i < n and self.phase != "storing" else "")
+                unit = self.task.get("unit") or ("presets" if self.task["kind"] in ("backup", "restore") else "messages")
+                if self.task["kind"] == "user" and self.phase == "send":
+                    unit = "messages"
+                if (self.task["kind"] == "restore" and self.phase == "verify") or \
+                        (self.task["kind"] == "user" and self.phase in ("verify", "safety", "storing")):
                     continue
                 self.p_phase.set_text(f"{i:,} of {n:,} {unit}")
                 continue
             if seg.startswith("ERROR:"):
                 self.task["error"] = seg[6:].strip()
-            elif seg.startswith(("Already written", "Partly sent", "The previous contents", "am4-restore ")):
+            elif seg.startswith(("Already written", "Partly sent", "The previous contents", "Previous contents",
+                                 "am4-restore ", "am4-cab ", "am4-nam ")):
                 self.task.setdefault("extra", []).append(seg)
             elif seg.startswith("Safety backup"):
                 self.phase = "safety"
-                self.p_phase.set_text("Saving the current presets first…")
+                self.p_phase.set_text("Saving what is there now first…" if self.task["kind"] == "user"
+                                      else "Saving the current presets first…")
                 m2 = re.search(r"saved to (\S+\.syx)", seg)
                 if m2:
                     self.task["safety"] = os.path.join(HERE, m2.group(1))
+            elif seg.startswith("saved to ") and seg.endswith(".syx"):
+                self.task["safety"] = os.path.join(HERE, seg[9:].strip())
+                self.phase = "send"
+                self.p_phase.set_text("Sending…")
+            elif seg.startswith("Sending ") and seg.endswith("messages:"):
+                self.phase = "send"
+                self.p_phase.set_text("Sending…")
+            elif seg.startswith("waiting for the AM4 to store"):
+                self.phase = "storing"
+                self.p_phase.set_text("The AM4 is storing it — this can take up to 10 seconds…")
+                self.p_eta.set_text("")
+            elif seg.startswith("Converting"):
+                self.p_phase.set_text("Converting the IR…")
+            elif seg.startswith("Nothing to save"):
+                self.task["nothing"] = True
             elif seg.startswith("Reading back"):
                 self.phase = "verify"
-                self.fraction = None
+                self.fraction = 0.90 if self.task["kind"] == "user" else None
+                if self.fraction:
+                    self.p_bar.set_fraction(self.fraction)
                 self.p_phase.set_text("Checking what the AM4 stored…")
                 self.p_eta.set_text("")
             elif seg.startswith("system settings"):
@@ -962,7 +1256,7 @@ class Window(Gtk.ApplicationWindow):
         self.p_bar.set_pulse_step(0.04)
         self.p_warn.set_text("Keep the AM4 connected and switched on." if task["kind"] != "backup" else "")
         self.p_stop.set_sensitive(True)
-        self.details.set_expanded(False)
+        self.details.set_expanded(True)      # always show live activity
         self.go("progress")
         cmd = [sys.executable, "-I", "-u", TOOL[tool]] + args
         self.write("$ " + " ".join(GLib.shell_quote(c) for c in [tool] + args) + "\n")
@@ -1033,12 +1327,15 @@ class Window(Gtk.ApplicationWindow):
         self.res_details = Gtk.Button(label="Details")
         self.res_details.connect("clicked", lambda *_: (self.details.set_expanded(True),
                                                         self.go("progress"), self.back_btn.set_visible(True)))
+        self.res_again = Gtk.Button(label="Send another file")
+        self.res_again.connect("clicked", lambda *_: self.go("send"))
         done = Gtk.Button(label="Done")
         done.add_css_class("suggested-action")
         done.add_css_class("am4-big")
         done.connect("clicked", lambda *_: self.go("home"))
         btns.append(self.res_folder)
         btns.append(self.res_details)
+        btns.append(self.res_again)
         btns.append(done)
         page.append(btns)
         return page
@@ -1046,17 +1343,39 @@ class Window(Gtk.ApplicationWindow):
     def finished(self, rc):
         self.proc = None
         t = self.task
+        if rc == 0:
+            self.p_bar.set_fraction(1.0)
+            self.p_eta.set_text("")
         self.res_file = None
+        if rc == 0 and t["kind"] == "user" and t.get("key") is not None:
+            # remember the new name so the slot list stays right without reading it again
+            names = self.slot_names.get(t["key"])
+            if names is not None:
+                names[t["slot"]] = t["name"]
+                if self.send_info and self.send_info.get("key") == t["key"]:
+                    self.set_slot_model(t["key"])
         for c in ("am4-ok", "am4-bad"):
             self.res_icon.remove_css_class(c)
         if rc == 0:
             self.res_icon.set_from_icon_name("emblem-ok-symbolic")
             self.res_icon.add_css_class("am4-ok")
             kind = t["kind"]
-            if kind == "backup":
+            if kind == "backup" and t.get("nothing"):
+                self.res_title.set_text("Nothing to back up")
+                self.res_text.set_text(f"There are no {t['what']} on the AM4, so no file was written.")
+            elif kind == "backup":
                 self.res_title.set_text("Backup complete")
                 self.res_text.set_text(f"Saved {t['what']} to\n{t['output']}")
                 self.res_file = t["output"]
+            elif kind == "user":
+                self.res_title.set_text(t.get("done", "Done"))
+                msg = t.get("done_text") or f"{t['what']}."
+                if t.get("verified"):
+                    msg += "\nIt was read back from the AM4 and matches."
+                if t.get("safety"):
+                    msg += f"\n\nWhat was there before is saved in\n{t['safety']}"
+                    self.res_file = t["safety"]
+                self.res_text.set_text(msg)
             elif kind == "restore":
                 self.res_title.set_text("Presets restored")
                 msg = f"Restored {t['what']}."
@@ -1087,6 +1406,11 @@ class Window(Gtk.ApplicationWindow):
             if t.get("safety"):
                 self.res_file = t["safety"]
         self.res_folder.set_visible(bool(self.res_file))
+        self.res_again.set_visible(t["kind"] in ("user", "upload", "restore", "try"))
+        if rc == 0 and t["kind"] == "user":
+            self.last_sent.set_text(f"✓ Last sent: {t.get('short') or t.get('what', '')}"
+                                    + (" — read back OK" if t.get("verified") else ""))
+            self.last_sent.set_visible(True)
         self.go("result")
         return False
 
@@ -1107,7 +1431,8 @@ class App(Gtk.Application):
 # ---------------------------------------------------------------- self-test (developer use)
 
 def self_test(app, win):
-    """AM4_GUI_SELFTEST=<backup.syx> [AM4_GUI_SHOTS=<dir>]: check parsing, load a file, take screenshots."""
+    """AM4_GUI_SELFTEST=<backup.syx> [AM4_GUI_SHOTS=<dir>] [AM4_GUI_WAV=<ir.wav> AM4_GUI_NAM=<model.nam>
+    AM4_GUI_CABSYX=<cab backup.syx>]: check parsing, load files, take screenshots. Sends nothing."""
     assert parse_ranges("A1-B2, C4") == [0, 1, 2, 3, 4, 5, 11]
     assert ranges([0, 1, 2, 3, 4, 5, 11]) == "A1–B2, C4"
     shots = os.environ.get("AM4_GUI_SHOTS")
@@ -1122,6 +1447,9 @@ def self_test(app, win):
         snap = Gtk.Snapshot()
         Gtk.WidgetPaintable.new(win).snapshot(snap, w, h)
         node = snap.to_node()
+        if node is None:              # nothing rendered yet (page still changing)
+            print("shot", tag, "skipped")
+            return
         tex = win.get_renderer().render_texture(node, None)
         tex.save_to_png(os.path.join(shots, f"{tag}.png"))
         print("shot", tag)
@@ -1176,9 +1504,87 @@ def self_test(app, win):
         shot("7-failed")
         print("failure text:", win.res_text.get_text().splitlines()[0])
         win.proc = None
+
+    def step_quit():
         app.quit()
 
-    steps = [step_home, step_backup, step_send, step_send2, step_progress, step_result, step_fail]
+    def step_wav():
+        win.go("send")
+        win.load_send_file(os.environ["AM4_GUI_WAV"])
+
+    def step_wav2():
+        i = win.send_info
+        assert i and i["kind"] == "user" and i["key"] == "ir", (win.f_title.get_text(), win.f_status.get_text())
+        print("wav:", win.f_title.get_text(), "|", win.f_status.get_text(), "|", win.s_start.get_label())
+        win.slots_listed("ir", 0, "Port: x\n    1  SC-D410XLT-ECS-BARBACOA\n    2  (empty)\n    3  (empty)\n\n"
+                                  "1 user cab(s) in 3 slot(s) read.\n")
+        print("after list:", win.u_slot.get_selected() + 1, "|", win.s_start.get_label(), "|", win.u_list_note.get_text())
+        win.u_slot.set_selected(0)
+        print("slot 1 chosen:", win.s_start.get_label(), "| destructive:", win.s_start.has_css_class("destructive-action"))
+        win.u_slot.set_selected(1)
+
+    def step_nam():
+        shot("8-wav")
+        win.load_send_file(os.environ["AM4_GUI_NAM"])
+
+    def step_nam2():
+        i = win.send_info
+        assert i and i["kind"] == "user" and i["key"] == "nam", (win.f_title.get_text(), win.f_status.get_text())
+        print("nam:", win.f_title.get_text(), "|", win.f_status.get_text(), "|", win.s_start.get_label())
+        win.u_try.set_active(True)
+        print("try:", win.s_start.get_label(), "| slot row sensitive:", win.u_slot_row.get_sensitive())
+
+    def step_nam3():
+        shot("9-nam")
+        win.u_store.set_active(True)
+        win.load_send_file(os.environ["AM4_GUI_CABSYX"])
+
+    def step_cabsyx():
+        i = win.send_info
+        assert i and i["kind"] == "user-restore", (win.f_title.get_text(), win.f_status.get_text())
+        print("cab syx:", win.f_title.get_text(), "|", win.f_status.get_text(), "|", win.s_start.get_label())
+        shot("10-cabsyx")
+        win.task = dict(kind="user", title="Installing IR", what="X \u2192 User Cab 2", unit="slots",
+                        done="IR installed", done_text="\u201cX\u201d is stored in User Cab 2.", key="ir", slot=1, name="X")
+        win.fraction, win.phase, win.parse_buf, win.cr = None, None, "", False
+        win.go("progress")
+        def bar(tag):
+            print(f"  {tag}: bar {win.p_bar.get_fraction():.2f} | {win.p_phase.get_text()} | {win.p_eta.get_text()}")
+        win.feed("Converting (pure Python, a few seconds)...\nSafety backup of 1 slot(s):\n"
+                 "\r  1/1 2    elapsed 0 s  left ~0 s     ")
+        bar("safety done")
+        win.feed("\n  saved to AM4-CAB-before-x.syx\nSending 10 messages:\n\r  5/10      elapsed 0 s  left ~1 s     ")
+        bar("half sent")
+        win.feed("\r  9/10      elapsed 1 s  left ~0 s     \n  waiting for the AM4 to store X ...\n")
+        bar("storing")
+        win.feed("\r  10/10      elapsed 9 s  left ~0 s     ")
+        bar("footer acked")
+        print("user progress:", win.task.get("safety"))
+        win.feed("\nReading back written slots:\n\r  1/1 2    elapsed 0 s  left ~0 s     \n\n")
+        bar("read back")
+        win.feed("Sent 1 cab(s) in 1 s; every message was acknowledged.\nRead-back: all 1 slot(s) match.\n")
+        win.finished(0)
+        bar("finished")
+        print("user result:", win.res_title.get_text(), "|", win.res_text.get_text().replace("\n", " / "))
+        print("slot list updated:", win.slot_names["ir"].get(1))
+
+    def step_user_done():
+        shot("11-user-result")
+        print("send-another shown:", win.res_again.get_visible())
+        win.res_again.emit("clicked")
+        win.load_send_file(os.environ["AM4_GUI_NAM"])
+
+    def step_again():
+        print("again:", win.stack.get_visible_child_name(), "|", win.last_sent.get_text(), "|",
+              win.f_title.get_text(), "|", win.s_start.get_label())
+        win.proc = object()
+        print("drop while busy accepted:", win.on_drop(None, None, 0, 0, win.f_card))
+        win.proc = None
+        shot("12-again")
+
+    extra = [step_wav, step_wav2, step_nam, step_nam2, step_nam3, step_cabsyx, step_user_done, step_again] \
+        if all(os.environ.get(k) for k in ("AM4_GUI_WAV", "AM4_GUI_NAM", "AM4_GUI_CABSYX")) else []
+    steps = [step_home, step_backup, step_send, step_send2, step_progress, step_result, step_fail] + extra + [step_quit]
 
     def tick():
         if win.checking:
