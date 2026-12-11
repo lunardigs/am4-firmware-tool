@@ -1,4 +1,4 @@
-# AM4 Tools for Linux
+# AM4 Tools for Linux - Firmware and File upload, plus Backup and Restore
 
 Native Linux tools for the Fractal Audio AM4. They back up presets and settings, restore presets, install firmware and cab packs, and manage your own impulse responses (User Cab IRs) and NAM models. These are the jobs that don't work in AM4-Edit under Wine/Proton.
 
@@ -85,6 +85,9 @@ Without `--send`, `am4-restore`, `am4-syx-send`, `am4-cab` and `am4-nam` only sh
 
 ## Files
 
-- `am4-protocol-notes.md`: technical notes on the AM4's SysEx protocol.
 - `logs/`: troubleshooting logs, created only when logging is turned on.
 - Launcher: `~/.local/share/applications/local.am4tools.gui.desktop`. If you move this folder, update its `Exec=` line.
+
+## Created with Claude Code and REA
+
+Vibed into existence
